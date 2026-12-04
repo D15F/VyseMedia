@@ -56,6 +56,14 @@ class LiveFavorites {
 
   static bool has(VerifiedPortal p, IptvStream s) => ids.value.contains(keyOf(p, s));
 
+  /// Reads them again (another profile's are in place).
+  static Future<void> reload() async {
+    _loaded = false;
+    ids.value = const {};
+    saved.value = const [];
+    await load();
+  }
+
   static Future<void> load() async {
     if (_loaded) return;
     _loaded = true;

@@ -150,6 +150,13 @@ class MangaFavorites {
     }
   }
 
+  /// Reads them again (another profile's are in place).
+  static Future<void> reload() async {
+    _loaded = false;
+    items.value = const [];
+    await load();
+  }
+
   static bool has(Manga m) => items.value.any((f) => f.id == m.id);
 
   static Future<void> toggle(Manga m) async {
@@ -250,6 +257,12 @@ class MangaHistory {
       _synced = {};
     }
     return _synced!;
+  }
+
+  /// Forgets what was read (another profile's history is in place).
+  static void reload() {
+    _synced = null;
+    revision.value++;
   }
 
   static Future<void> _saveRows() async {

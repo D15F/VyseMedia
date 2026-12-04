@@ -22,6 +22,7 @@ typedef MusicAddress = ({String url, String? userAgent});
 
 class MusicPlayer extends ChangeNotifier {
   MusicPlayer._() {
+    _made = true;
     _player.streams.playing.listen((v) {
       playing = v;
       notifyListeners();
@@ -119,6 +120,12 @@ class MusicPlayer extends ChangeNotifier {
   }
 
   static final instance = MusicPlayer._();
+  static bool _made = false;
+
+  /// Stops the music, if any was ever started (another profile is taking over).
+  static Future<void> stopIfAny() async {
+    if (_made) await instance.stop();
+  }
 
   final _player = Player.audio();
   final position = ValueNotifier(Duration.zero);

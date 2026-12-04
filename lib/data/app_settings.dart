@@ -350,6 +350,17 @@ class AppSettings {
     }
   }
 
+  /// Reads every setting again (another profile's are in place): one not saved goes back to its
+  /// default.
+  static void reload() {
+    final p = _prefs;
+    if (p == null) return;
+    for (final s in _all) {
+      final v = p.get(s.key);
+      s.value = v != null && (s.fallback == null || v.runtimeType == s.fallback.runtimeType) ? v : s.fallback;
+    }
+  }
+
   /// Every setting's saved name (a new profile can start with the settings of the one in use).
   static Set<String> get keys => {for (final s in _all) s.key};
 

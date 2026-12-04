@@ -88,6 +88,25 @@ class Account {
     }
   }
 
+  /// Takes up the session saved now (another profile's is in place): signed in as it, or
+  /// signed out when it has none.
+  static Future<void> reload() async {
+    final raw = (await SharedPreferences.getInstance()).getString(_key);
+    if (raw == null || raw.isEmpty) {
+      if (pb.authStore.isValid || pb.authStore.token.isNotEmpty) pb.authStore.clear();
+      _fromStore();
+      return;
+    }
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      final r = j['record'] ?? j['model'];
+      pb.authStore.save('${j['token'] ?? ''}', r is Map ? RecordModel.fromJson(Map<String, dynamic>.from(r)) : null);
+    } catch (_) {
+      pb.authStore.clear();
+    }
+    _fromStore();
+  }
+
   static bool get signedIn => user.value != null;
 
   static void _fromStore() {

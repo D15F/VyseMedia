@@ -79,6 +79,12 @@ class Outbox {
   static int count(TrackerId s) => _items.values.where((i) => i.service == s).length;
   static OutboxItem? find(TrackerId s, String kind, String key) => _items['${s.name}:$kind:$key'];
 
+  /// Reads the file again (another profile's is in place).
+  static Future<void> reload() async {
+    _items.clear();
+    await load();
+  }
+
   static Future<void> load() async {
     try {
       final dir = await getApplicationSupportDirectory();

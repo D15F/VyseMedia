@@ -99,6 +99,18 @@ class TrackerHub {
   };
 
   static Future<void> initialize() async {
+    await _readAll();
+    // imported watchlists, and what was watched there: what changed since (once the app has
+    // settled), and again whenever the app comes back (each service only when it's due)
+    unawaited(Future<void>.delayed(const Duration(seconds: 20), () async {
+      await LibraryImport.follow();
+      await WatchedSync.pull(on: _watchedOn);
+    }));
+    _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(WatchedSync.pull(on: _watchedOn)));
+  }
+
+  /// The updates waiting, what was counted, and each service's sign-in.
+  static Future<void> _readAll() async {
     await Outbox.load();
     await _loadTold();
     final next = <TrackerId, TrackerState>{};
@@ -117,16 +129,16 @@ class TrackerHub {
     }
     states.value = next;
     unawaited(_pump());
-    // imported watchlists, and what was watched there: what changed since (once the app has
-    // settled), and again whenever the app comes back (each service only when it's due)
-    unawaited(Future<void>.delayed(const Duration(seconds: 20), () async {
-      await LibraryImport.follow();
-      await WatchedSync.pull(on: _watchedOn);
-    }));
-    _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(WatchedSync.pull(on: _watchedOn)));
   }
 
   static AppLifecycleListener? _lifecycle;
+
+  /// Reads the sign-ins, what was counted and the updates waiting again (another profile's
+  /// are in place).
+  static Future<void> reload() async {
+    await Outbox.reload();
+    await _readAll();
+  }
 
   /// Whether watched and unwatched go both ways with [id]: signed in, "Scrobble what I watch" on.
   static bool _watchedOn(TrackerId id) => _scrobblers.contains(id) && _live(id) && _enabled(id);

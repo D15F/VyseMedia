@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../core/layout.dart';
 import '../../core/theme.dart';
@@ -9,10 +10,13 @@ import '../../dpad/dpad_root.dart' show backBindings;
 import '../../dpad/dpad_traversal.dart';
 import '../../dpad/input_mode_tracker.dart' show InputMode, InputModeTracker;
 import '../../widgets/common.dart';
+import '../shell/floating.dart' show FloatingLayer;
+import '../shell/shell.dart' show AppShell;
+import 'profile_switch.dart';
 
-/// "Who's watching?": the profiles, up to five, as a row of pictures. OK on one watches as it
-/// (another profile than the one in use: VyseTV starts again with its data in place). Manage
-/// profiles names them, colours them, removes them, and says whether this asks as VyseTV opens.
+/// "Who's watching?": the profiles, up to five, as a row of pictures. OK on one watches as it:
+/// another profile than the one in use is put in place while the app runs, and Home opens for
+/// it. Manage profiles (or holding OK on one) names them, colours them and removes them.
 ///
 /// [atStart]: shown as VyseTV opens; picking the profile in use (or Back) goes on to [then].
 class WhoIsWatchingPage extends StatefulWidget {
@@ -26,7 +30,9 @@ class WhoIsWatchingPage extends StatefulWidget {
 
 class _WhoIsWatchingPageState extends State<WhoIsWatchingPage> {
   bool _manage = false;
-  bool _busy = false;
+
+  /// The profile being put in place, while it is.
+  String? _switching;
   final _first = FocusNode(debugLabel: "Who's watching: the profile in use");
 
   @override
@@ -58,146 +64,229 @@ class _WhoIsWatchingPageState extends State<WhoIsWatchingPage> {
     return n.isEmpty || n == 'Guest' ? 'You' : n;
   }
 
+  static Route<void> _fade(Widget page) => PageRouteBuilder(
+    transitionDuration: const Duration(milliseconds: 450),
+    pageBuilder: (_, _, _) => page,
+    transitionsBuilder: (_, a, _, child) => FadeTransition(opacity: CurvedAnimation(parent: a, curve: Curves.easeOutCubic), child: child),
+  );
+
+  /// On as the profile in use: back where you were (from Settings), or the app (as it opens).
   void _goOn() {
     final next = widget.then;
     if (next == null) {
       Navigator.of(context).maybePop();
       return;
     }
-    Navigator.of(context).pushReplacement(PageRouteBuilder(
-      transitionDuration: const Duration(milliseconds: 450),
-      pageBuilder: (_, _, _) => next(),
-      transitionsBuilder: (_, a, _, child) => FadeTransition(opacity: CurvedAnimation(parent: a, curve: Curves.easeOutCubic), child: child),
-    ));
+    Navigator.of(context).pushReplacement(_fade(next()));
+  }
+
+  /// Home, built afresh for the profile now in place.
+  void _home() {
+    Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(_fade(const AppShell()), (_) => false);
+    // (the floating player's layer goes with the old pages; the new ones put it back)
+    WidgetsBinding.instance.addPostFrameCallback((_) => FloatingLayer.attach());
   }
 
   Future<void> _pick(Profile p) async {
-    if (_busy) return;
+    if (_switching != null) return;
     if (_manage) return _edit(p);
     if (p.id.isEmpty || p.id == Profiles.active.value) return _goOn();
-    setState(() => _busy = true);
-    final restarted = await Profiles.switchTo(p.id);
-    if (restarted || !mounted) return;
-    // (an iPhone, an Apple TV, an LG or a Samsung TV: VyseTV can't start itself again)
-    await showDialog<void>(
-      context: context,
-      useRootNavigator: true,
-      barrierDismissible: false,
-      builder: (context) => _Box(
-        title: 'Open VyseTV again',
-        body: [
-          Text("VyseTV closes now. Open it again and you're watching as ${p.name}.", style: TextStyle(color: VyseColors.textDim, height: 1.4)),
-        ],
-        actions: [PillButton(primary: true, icon: Icons.check_rounded, label: 'Close VyseTV', onTap: () => Navigator.of(context).pop())],
-      ),
-    );
-    Profiles.quit();
+    try {
+      await _switchTo(p);
+    } catch (e) {
+      debugPrint('Profiles: switching: $e');
+      if (!mounted) return;
+      setState(() => _switching = null);
+      showToast(context, Text("Couldn't switch to ${p.name}", style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)), icon: Icons.error_outline_rounded);
+      return;
+    }
+    if (mounted) _home();
+  }
+
+  Future<void> _switchTo(Profile p) async {
+    setState(() => _switching = p.name);
+    final shown = DateTime.now();
+    try {
+      await switchProfile(p.id);
+    } finally {
+      // (long enough to read whose it is now; the swap itself takes a moment)
+      final left = const Duration(milliseconds: 650) - DateTime.now().difference(shown);
+      if (left > Duration.zero) await Future<void>.delayed(left);
+    }
   }
 
   Future<void> _add() async {
-    final made = await showDialog<bool>(context: context, useRootNavigator: true, builder: (_) => _ProfileDialog(youName: _youName));
-    if (made == true && mounted) setState(() {});
+    if (_switching != null) return;
+    await showDialog<String>(context: context, useRootNavigator: true, builder: (_) => _ProfileDialog(youName: _youName));
+    if (mounted) setState(() {});
   }
 
   Future<void> _edit(Profile p) async {
+    if (_switching != null) return;
     if (p.id.isEmpty) return _add(); // ("you", before there are profiles: make the first)
-    await showDialog<bool>(context: context, useRootNavigator: true, builder: (_) => _ProfileDialog(profile: p, youName: _youName));
+    final did = await showDialog<String>(context: context, useRootNavigator: true, builder: (_) => _ProfileDialog(profile: p, youName: _youName));
+    if (!mounted) return;
+    if (did == 'remove') await _remove(p);
     if (mounted) setState(() {});
+  }
+
+  /// Removes [p] (asked first, in its box). The one in use: another is put in place first.
+  Future<void> _remove(Profile p) async {
+    if (p.id != Profiles.active.value) {
+      await Profiles.remove(p.id);
+      return;
+    }
+    final other = Profiles.list.value.where((x) => x.id != p.id).firstOrNull;
+    if (other == null) return;
+    await _switchTo(other);
+    await Profiles.remove(p.id);
+    if (!mounted) return;
+    setState(() {
+      _switching = null;
+      _manage = false;
+    });
+    if (widget.then == null) _home(); // (from Settings: Home for the profile now in use)
   }
 
   @override
   Widget build(BuildContext context) {
     final phone = Layout.isPhone(context);
-    final size = phone ? 92.0 : (tvLook ? 132.0 : 120.0);
+    final tv = tvLook;
+    final size = phone ? 96.0 : (tv ? 140.0 : 128.0);
     return CallbackShortcuts(
       // Back: out of Manage profiles first; as VyseTV opens, on as the profile in use
       bindings: backBindings(() {
+        if (_switching != null) return;
         if (_manage) {
           setState(() => _manage = false);
         } else {
           _goOn();
         }
       }),
-      child: ColoredBox(
+      // (a Material, not a plain colour: it opens over the whole app, where nothing above it
+      // gives the text its style)
+      child: Material(
         color: VyseColors.bg,
-        child: SafeArea(
-          child: ValueListenableBuilder<List<Profile>>(
-            valueListenable: Profiles.list,
-            builder: (context, _, _) {
-              final profiles = _profiles;
-              final more = Profiles.list.value.length < Profiles.most;
-              return Center(
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.symmetric(horizontal: phone ? 18 : 48, vertical: 30),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _manage ? 'Manage profiles' : "Who's watching?",
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: phone ? 26 : 38, fontWeight: FontWeight.w800, letterSpacing: -.8),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _manage
-                            ? 'Pick a profile to rename it, change its colour or remove it'
-                            : 'Each profile has its own Continue watching, lists, settings and Trakt, Simkl and AniList',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 14, color: VyseColors.textDim),
-                      ),
-                      SizedBox(height: phone ? 28 : 44),
-                      DpadRail(
-                        child: Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: phone ? 16 : 28,
-                          runSpacing: 22,
-                          children: [
-                            for (final p in profiles)
-                              _Tile(
-                                name: p.name,
-                                color: Color(Profiles.colors[p.color % Profiles.colors.length]),
-                                size: size,
-                                inUse: p.id.isEmpty || p.id == Profiles.active.value,
-                                editing: _manage,
-                                focusNode: p.id.isEmpty || p.id == Profiles.active.value ? _first : null,
-                                onTap: () => _pick(p),
-                              ),
-                            if (more)
-                              _Tile(name: 'Add profile', size: size, add: true, onTap: _add),
-                          ],
-                        ),
-                      ),
-                      SizedBox(height: phone ? 30 : 46),
-                      if (_busy)
-                        const SizedBox.square(dimension: 26, child: CircularProgressIndicator(strokeWidth: 2.4))
-                      else
-                        Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: 12,
-                          runSpacing: 12,
-                          children: [
-                            PillButton(
-                              icon: _manage ? Icons.check_rounded : Icons.edit_outlined,
-                              label: _manage ? 'Done' : 'Manage profiles',
-                              onTap: () => setState(() => _manage = !_manage),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // a soft light from above, in the theme's colour
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: RadialGradient(
+                  center: const Alignment(0, -1.1),
+                  radius: 1.25,
+                  colors: [VyseColors.accent.withValues(alpha: .22), VyseColors.accent.withValues(alpha: .05), Colors.transparent],
+                  stops: const [0, .45, 1],
+                ),
+              ),
+            ),
+            SafeArea(
+              child: ValueListenableBuilder<List<Profile>>(
+                valueListenable: Profiles.list,
+                builder: (context, _, _) {
+                  final profiles = _profiles;
+                  final more = Profiles.list.value.length < Profiles.most;
+                  return Center(
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.symmetric(horizontal: phone ? 18 : 48, vertical: tv ? 20 : 30),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SvgPicture.asset('assets/brand/vyse_helm.svg', width: phone ? 36 : (tv ? 42 : 46), height: phone ? 36 : (tv ? 42 : 46)),
+                          SizedBox(height: phone ? 18 : (tv ? 14 : 26)),
+                          Text(
+                            _manage ? 'Manage profiles' : "Who's watching?",
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: phone ? 28 : (tv ? 40 : 40), fontWeight: FontWeight.w800, letterSpacing: -1, color: VyseColors.text),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            _manage
+                                ? 'Pick a profile to rename it, change its colour or remove it'
+                                : 'Everyone gets their own Continue watching, lists, settings and Trakt, Simkl and AniList',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: tv ? 15 : 14, color: VyseColors.textDim, height: 1.35),
+                          ),
+                          SizedBox(height: phone ? 34 : (tv ? 34 : 46)),
+                          DpadRail(
+                            child: Wrap(
+                              alignment: WrapAlignment.center,
+                              spacing: phone ? 18 : (tv ? 34 : 30),
+                              runSpacing: 24,
+                              children: [
+                                for (final p in profiles)
+                                  _Tile(
+                                    name: p.name,
+                                    color: Color(Profiles.colors[p.color % Profiles.colors.length]),
+                                    size: size,
+                                    inUse: p.id.isEmpty || p.id == Profiles.active.value,
+                                    editing: _manage,
+                                    focusNode: p.id.isEmpty || p.id == Profiles.active.value ? _first : null,
+                                    onTap: () => _pick(p),
+                                    onHold: () => _edit(p),
+                                  ),
+                                if (more) _Tile(name: 'Add profile', size: size, add: true, onTap: _add),
+                              ],
                             ),
-                            if (_manage && Profiles.list.value.length > 1)
-                              ValueListenableBuilder<bool>(
-                                valueListenable: Profiles.ask,
-                                builder: (context, ask, _) => PillButton(
-                                  icon: ask ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded,
-                                  label: 'Ask when VyseTV opens',
-                                  onTap: () => Profiles.setAsk(!ask),
+                          ),
+                          SizedBox(height: phone ? 34 : (tv ? 30 : 46)),
+                          DpadRail(
+                            child: Wrap(
+                              alignment: WrapAlignment.center,
+                              spacing: 12,
+                              runSpacing: 12,
+                              children: [
+                                PillButton(
+                                  icon: _manage ? Icons.check_rounded : Icons.edit_outlined,
+                                  label: _manage ? 'Done' : 'Manage profiles',
+                                  onTap: () => setState(() => _manage = !_manage),
                                 ),
-                              ),
+                                if (_manage && Profiles.list.value.length > 1)
+                                  ValueListenableBuilder<bool>(
+                                    valueListenable: Profiles.ask,
+                                    builder: (context, ask, _) => PillButton(
+                                      icon: ask ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded,
+                                      label: 'Ask when VyseTV opens',
+                                      onTap: () => Profiles.setAsk(!ask),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          if (tv && !_manage) ...[
+                            const SizedBox(height: 14),
+                            Text('Hold OK on a profile to change it', style: TextStyle(fontSize: 13, color: VyseColors.textFaint)),
                           ],
-                        ),
-                    ],
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            // putting a profile in place: a moment with its name, over everything
+            IgnorePointer(
+              ignoring: _switching == null,
+              child: AnimatedOpacity(
+                opacity: _switching == null ? 0 : 1,
+                duration: const Duration(milliseconds: 220),
+                child: ColoredBox(
+                  color: VyseColors.bg.withValues(alpha: .94),
+                  child: Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      SizedBox.square(dimension: tv ? 40 : 34, child: CircularProgressIndicator(strokeWidth: 3, color: VyseColors.accent)),
+                      const SizedBox(height: 22),
+                      Text(
+                        _switching == null ? '' : 'Switching to ${_switching!}',
+                        style: TextStyle(fontSize: tv ? 22 : 19, fontWeight: FontWeight.w700, color: VyseColors.text),
+                      ),
+                    ]),
                   ),
                 ),
-              );
-            },
-          ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -206,7 +295,17 @@ class _WhoIsWatchingPageState extends State<WhoIsWatchingPage> {
 
 /// One profile's picture and name (or Add profile).
 class _Tile extends StatelessWidget {
-  const _Tile({required this.name, required this.size, required this.onTap, this.color, this.inUse = false, this.editing = false, this.add = false, this.focusNode});
+  const _Tile({
+    required this.name,
+    required this.size,
+    required this.onTap,
+    this.onHold,
+    this.color,
+    this.inUse = false,
+    this.editing = false,
+    this.add = false,
+    this.focusNode,
+  });
   final String name;
   final Color? color;
   final double size;
@@ -216,68 +315,96 @@ class _Tile extends StatelessWidget {
   final FocusNode? focusNode;
   final VoidCallback onTap;
 
+  /// Holding OK (a long press): change it.
+  final VoidCallback? onHold;
+
   @override
-  Widget build(BuildContext context) => Pressable(
-    onTap: onTap,
-    focusNode: focusNode,
-    tooltip: add ? 'Add profile' : (editing ? 'Edit $name' : name),
-    focusRadius: 18,
-    focusInset: const EdgeInsets.only(bottom: 34),
-    builder: (context, hovered, pressed) => SizedBox(
-      width: size,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          AnimatedScale(
-            scale: pressed ? .96 : (hovered ? 1.05 : 1),
-            duration: const Duration(milliseconds: 160),
-            child: Container(
-              width: size,
-              height: size,
-              decoration: BoxDecoration(
-                color: add ? VyseColors.ink.withValues(alpha: hovered ? .12 : .06) : color,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: hovered ? VyseColors.ink : (add ? VyseColors.stroke : Colors.transparent), width: hovered ? 2.5 : 1),
-                gradient: add || color == null
-                    ? null
-                    : LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [color!, Color.lerp(color, Colors.black, .35)!]),
-              ),
-              alignment: Alignment.center,
-              child: add
-                  ? Icon(Icons.add_rounded, size: size * .42, color: VyseColors.textDim)
-                  : Stack(alignment: Alignment.center, children: [
-                      Text(
-                        name.characters.first.toUpperCase(),
-                        style: TextStyle(fontSize: size * .44, fontWeight: FontWeight.w800, color: Colors.white),
-                      ),
-                      if (editing)
-                        Positioned.fill(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(color: Colors.black.withValues(alpha: .45), borderRadius: BorderRadius.circular(16)),
-                            child: Icon(Icons.edit_rounded, size: size * .3, color: Colors.white),
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(size * .16);
+    return Pressable(
+      onTap: onTap,
+      onLongPress: onHold,
+      focusNode: focusNode,
+      tooltip: add ? 'Add profile' : (editing ? 'Edit $name' : name),
+      focusRadius: size * .16,
+      focusInset: const EdgeInsets.only(bottom: 38),
+      builder: (context, hovered, pressed) => SizedBox(
+        width: size,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedScale(
+              scale: pressed ? .96 : (hovered ? 1.07 : 1),
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: size,
+                height: size,
+                // (the ring round it is the app's own focus ring; no shadow: a TV draws no blurs)
+                decoration: BoxDecoration(
+                  color: add ? VyseColors.ink.withValues(alpha: hovered ? .12 : .05) : null,
+                  borderRadius: radius,
+                  border: add ? Border.all(color: VyseColors.ink.withValues(alpha: hovered ? .3 : .16), width: 1.5) : null,
+                  gradient: add || color == null
+                      ? null
+                      : LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color.lerp(color, Colors.white, .12)!, Color.lerp(color, Colors.black, .38)!]),
+                ),
+                alignment: Alignment.center,
+                child: add
+                    ? Icon(Icons.add_rounded, size: size * .4, color: hovered ? VyseColors.text : VyseColors.textDim)
+                    : Stack(fit: StackFit.expand, alignment: Alignment.center, children: [
+                        // (in Manage profiles the pencil takes the letter's place)
+                        if (!editing) Center(child: Text(
+                          name.characters.first.toUpperCase(),
+                          style: TextStyle(
+                            fontSize: size * .46,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                            shadows: const [Shadow(color: Color(0x40000000), blurRadius: 12, offset: Offset(0, 4))],
                           ),
-                        ),
-                    ]),
+                        )),
+                        if (editing)
+                          Positioned.fill(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(color: Colors.black.withValues(alpha: .35), borderRadius: radius),
+                              child: Center(
+                                child: Container(
+                                  width: size * .42,
+                                  height: size * .42,
+                                  decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 2.5)),
+                                  child: Icon(Icons.edit_rounded, size: size * .2, color: Colors.white),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ]),
+              ),
             ),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            height: 24,
-            child: Text(
-              name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 14.5, fontWeight: inUse ? FontWeight.w700 : FontWeight.w500, color: hovered || inUse ? VyseColors.text : VyseColors.textDim),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 26,
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: size >= 140 ? 16.5 : 15,
+                  fontWeight: hovered || inUse ? FontWeight.w700 : FontWeight.w500,
+                  color: hovered ? VyseColors.text : (inUse ? VyseColors.text.withValues(alpha: .85) : VyseColors.textDim),
+                ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// Make a profile, or change one ([profile]): its name and colour; a new one can start with the
-/// settings and addons of the profile in use; one that isn't in use can be removed.
+/// settings and addons of the profile in use. Pops 'saved', or 'remove' once removing it was
+/// agreed to (the page does it).
 class _ProfileDialog extends StatefulWidget {
   const _ProfileDialog({this.profile, required this.youName});
   final Profile? profile;
@@ -311,19 +438,26 @@ class _ProfileDialogState extends State<_ProfileDialog> {
     } else {
       await Profiles.rename(widget.profile!.id, name: name.isEmpty ? null : name, color: _color);
     }
-    if (mounted) Navigator.of(context).pop(true);
+    if (mounted) Navigator.of(context).pop('saved');
   }
 
   Future<void> _remove() async {
     final p = widget.profile!;
+    final inUse = p.id == Profiles.active.value;
+    final other = Profiles.list.value.where((x) => x.id != p.id).firstOrNull;
     final sure = await showDialog<bool>(
       context: context,
       useRootNavigator: true,
       builder: (context) => _Box(
         title: 'Remove ${p.name}?',
         body: [
-          Text('Its Continue watching, lists, history, settings and sign-ins go with it. This can\'t be undone.',
-              style: TextStyle(color: VyseColors.textDim, height: 1.4)),
+          Text(
+            [
+              'Its Continue watching, lists, history, settings and sign-ins go with it. This can\'t be undone.',
+              if (inUse && other != null) 'You\'re watching as ${p.name} now, so VyseTV switches to ${other.name} first.',
+            ].join('\n\n'),
+            style: TextStyle(color: VyseColors.textDim, height: 1.4),
+          ),
         ],
         actions: [
           PillButton(icon: Icons.close_rounded, label: 'Keep it', onTap: () => Navigator.of(context).pop(false)),
@@ -331,16 +465,14 @@ class _ProfileDialogState extends State<_ProfileDialog> {
         ],
       ),
     );
-    if (sure != true) return;
-    await Profiles.remove(p.id);
-    if (mounted) Navigator.of(context).pop(true);
+    if (sure == true && mounted) Navigator.of(context).pop('remove');
   }
 
   @override
   Widget build(BuildContext context) {
     final p = widget.profile;
-    final inUse = p != null && p.id == Profiles.active.value;
     final from = Profiles.current?.name ?? widget.youName;
+    final canRemove = p != null && Profiles.list.value.length > 1;
     return _Box(
       title: _new ? 'Add a profile' : 'Edit ${p!.name}',
       body: [
@@ -391,8 +523,8 @@ class _ProfileDialogState extends State<_ProfileDialog> {
         ],
       ],
       actions: [
-        if (!_new && !inUse) PillButton(icon: Icons.delete_outline_rounded, label: 'Remove', onTap: _remove),
-        PillButton(icon: Icons.close_rounded, label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
+        if (canRemove) PillButton(icon: Icons.delete_outline_rounded, label: 'Remove', onTap: _remove),
+        PillButton(icon: Icons.close_rounded, label: 'Cancel', onTap: () => Navigator.of(context).pop()),
         PillButton(primary: true, icon: Icons.check_rounded, label: _new ? 'Add' : 'Save', onTap: _save),
       ],
     );
@@ -409,9 +541,9 @@ class _Box extends StatelessWidget {
   @override
   Widget build(BuildContext context) => AlertDialog(
     backgroundColor: VyseColors.surface,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
     title: Text(title, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
-    content: SizedBox(width: 420, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: body)),
+    content: SizedBox(width: 440, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: body)),
     actions: [DpadRail(child: Wrap(spacing: 10, runSpacing: 10, alignment: WrapAlignment.end, children: actions))],
   );
 }

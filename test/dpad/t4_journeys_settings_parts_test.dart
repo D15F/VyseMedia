@@ -1,22 +1,17 @@
 // Settings > Playback and Appearance as parts you open one at a time (the user, 2026-12-04: "the
 // playback and apperance settings would be too much, too cluttered, so organize them into
-// sections i can enter"), and Who's watching? (profiles), with a remote.
-import 'dart:io';
+// sections i can enter"), with a remote. (Who's watching? is in t4_journeys_profiles_test.dart.)
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vyse_tv/core/platform/platform_detector.dart';
 import 'package:vyse_tv/data/app_settings.dart';
-import 'package:vyse_tv/data/profiles/profiles.dart';
 import 'package:vyse_tv/screens/profile/profile_page.dart';
-import 'package:vyse_tv/screens/profiles/profiles_page.dart';
 import 'package:vyse_tv/widgets/common.dart';
 
 import 'bed/phase8_pages.dart' show openSettings;
 import 'harness.dart';
 
-String _tip() => FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Pressable>()?.tooltip ?? '';
 
 void main() {
   setUpAll(() async {
@@ -64,60 +59,4 @@ void main() {
     await Bed.ok(t);
     expect(AppSettings.contentWarning.value, was);
   }, variant: tv);
-
-  group("Who's watching?", () {
-    late Directory dir;
-    setUp(() async {
-      dir = await Directory.systemTemp.createTemp('vyse_profiles');
-      Profiles.debugDir = dir;
-      Profiles.debugRestart = () async => true;
-      Profiles.list.value = const [];
-      Profiles.active.value = null;
-    });
-    tearDown(() async {
-      Profiles.debugDir = null;
-      Profiles.debugRestart = null;
-      Profiles.list.value = const [];
-      Profiles.active.value = null;
-      await dir.delete(recursive: true);
-    });
-
-    testWidgets('the ring starts on you, Right reaches Add profile, a profile is made, and OK on it asks VyseTV to start again as it', (t) async {
-      await Bed.pumpShell(t);
-      await Bed.dpadMode(t);
-      await Bed.push(t, const WhoIsWatchingPage());
-      await Bed.settle(t, rounds: 2);
-      expect(find.text("Who's watching?"), findsOneWidget);
-      expect(_tip(), isNot('Add profile'), reason: 'the ring starts on the profile in use');
-      await Bed.right(t);
-      expect(_tip(), 'Add profile');
-      await Bed.ok(t);
-      await Bed.settle(t, rounds: 2);
-      expect(find.text('Add a profile'), findsOneWidget, reason: 'OK opens the box');
-      await t.enterText(find.byType(TextField), 'Kid');
-      await Bed.settle(t, rounds: 1);
-      await Bed.focus(t, find.widgetWithText(Pressable, 'Add').last);
-      await Bed.ok(t);
-      for (var i = 0; i < 20 && Profiles.list.value.length < 2; i++) {
-        await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
-        await Bed.settle(t, rounds: 1);
-      }
-      expect([for (final p in Profiles.list.value) p.name].last, 'Kid', reason: 'the profile is made');
-      expect(find.text('Kid'), findsOneWidget);
-      await Bed.picture(t, 'settings_parts/whos_watching_tv');
-      // over to Kid, and OK: VyseTV is asked to start again as Kid
-      for (var i = 0; i < 4 && _tip() != 'Kid'; i++) {
-        await Bed.right(t);
-      }
-      expect(_tip(), 'Kid', reason: 'Right goes along the profiles');
-      await Bed.ok(t);
-      for (var i = 0; i < 10; i++) {
-        await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-        await Bed.settle(t, rounds: 1);
-      }
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString('vyse.profiles.next'), Profiles.list.value.last.id, reason: 'Kid is next, as VyseTV starts again');
-      await Bed.back(t);
-    }, variant: tv);
-  });
 }

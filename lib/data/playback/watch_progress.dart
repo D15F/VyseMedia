@@ -170,6 +170,12 @@ class WatchProgress {
     } catch (_) {}
   }
 
+  /// Reads it again (another profile's is in place).
+  static Future<void> reload() async {
+    entries.value = const [];
+    await initialize();
+  }
+
   static WatchEntry? _tryParse(Map<String, dynamic> j) {
     try {
       return WatchEntry.fromJson(j);

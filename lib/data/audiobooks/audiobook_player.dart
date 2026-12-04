@@ -347,6 +347,19 @@ class AudiobookPlayer extends ChangeNotifier {
     syncRevision.value++;
   }
 
+  /// Stops the book playing, if a player was ever made (another profile is taking over).
+  static Future<void> stopIfAny() async => _created?.stop();
+
+  /// Reads the books in progress again (another profile's are in place).
+  static Future<void> reloadRecents() async {
+    final player = _created;
+    if (player != null) {
+      player.recents.value = const [];
+      await player._loadRecents();
+    }
+    syncRevision.value++;
+  }
+
   Future<void> _loadRecents() async {
     try {
       final prefs = await SharedPreferences.getInstance();

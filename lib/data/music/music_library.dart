@@ -224,6 +224,15 @@ class MusicLibrary {
 
   static List<SyncSource> get syncSources => [_likes.source, _playlists.source, _albums.source, _artists.source, _saved.source];
 
+  /// Reads it all again (another profile's is in place).
+  static Future<void> reload() async {
+    for (final s in [_likes, _playlists, _albums, _artists, _saved]) {
+      s.items.value = const {};
+    }
+    history.value = const [];
+    await initialize();
+  }
+
   // ── liked songs ──
 
   static ValueListenable<Map<String, Map<String, dynamic>>> get likesListenable => _likes.items;

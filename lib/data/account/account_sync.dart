@@ -99,7 +99,25 @@ class AccountSync {
     _onAccount();
   }
 
+  static bool _paused = false;
+
+  /// Stops syncing while one profile's data is swapped for another's (profiles/profiles.dart):
+  /// nothing of either goes to the other's account.
+  static void pause() {
+    _paused = true;
+    _stop();
+    _user = null;
+    _merging = null;
+  }
+
+  /// Syncs again, with the account and the data now in place.
+  static void resume() {
+    _paused = false;
+    _onAccount();
+  }
+
   static void _onAccount() {
+    if (_paused) return;
     final id = Account.user.value?.id;
     if (id == _user) return;
     _stop();
@@ -307,7 +325,7 @@ class AccountSync {
   // ── changes made on this device ──
 
   static void _onLocal(String kind) {
-    if (_user == null) return;
+    if (_user == null || _paused) return;
     _timers[kind]?.cancel();
     _timers[kind] = Timer(const Duration(milliseconds: 300), () => _pushChanges(kind));
   }

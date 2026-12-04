@@ -52,6 +52,14 @@ abstract final class UpNext {
     } catch (_) {}
   }();
 
+  /// Reads the answers again (another profile's are in place).
+  static Future<void> reload() async {
+    _answers.clear();
+    _loading = null;
+    await initialize();
+    answered.value++;
+  }
+
   /// Whether [e] is a show that could have an episode after the one it's on.
   static bool couldHaveNext(WatchEntry e, [DateTime? now]) =>
       e.season != null && e.episode != null && e.media.isTv && e.finished && !e.hidden && (now ?? DateTime.now()).difference(e.updated) < window;

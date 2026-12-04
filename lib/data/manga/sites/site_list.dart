@@ -561,6 +561,14 @@ abstract final class MangaSites {
 
   static bool _loaded = false;
 
+  /// Reads the pins again (another profile's are in place).
+  static Future<void> reload() async {
+    _loaded = false;
+    pinned.value = const ['mangadex.org', 'mangapark.cc', 'asurascans.com'];
+    adult.value = false;
+    await load();
+  }
+
   static Future<void> load() async {
     if (_loaded) return;
     _loaded = true;

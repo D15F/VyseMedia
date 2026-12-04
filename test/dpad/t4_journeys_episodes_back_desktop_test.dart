@@ -2,7 +2,6 @@
 // Up goes back to the first (the TV's is in t4_journeys_episodes_back_test.dart).
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:vyse_tv/core/platform/platform_detector.dart';
 import 'package:vyse_tv/screens/player/player_episodes.dart';
 import 'package:vyse_tv/screens/player/player_page.dart' show PlayerEpisode;
 import 'package:vyse_tv/widgets/common.dart';

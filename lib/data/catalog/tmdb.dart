@@ -634,6 +634,12 @@ class MyList {
     } catch (_) {}
   }
 
+  /// Reads it again (another profile's is in place).
+  static Future<void> reload() async {
+    _set(const [], persist: false);
+    await initialize();
+  }
+
   static Map<String, dynamic> _toJson(SavedTitle s) => {
     'm': {
       'id': s.media.id,
