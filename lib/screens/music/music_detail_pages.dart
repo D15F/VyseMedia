@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../core/format.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
+import '../../core/platform/platform_detector.dart';
 import '../../core/theme.dart';
 import '../../core/lean.dart';
 import '../../data/music/music_player.dart';
@@ -40,18 +42,79 @@ Future<void> openGenre(BuildContext context, MusicGenre g) => Navigator.of(conte
 Future<void> openArtist(BuildContext context, String id, String name) => openYtArtist(context, id, name: name);
 
 /// The full player goes over everything, rail included.
-Future<void> openMusicPlayer(BuildContext context) => Navigator.of(context, rootNavigator: true).push(PageRouteBuilder(
-      transitionDuration: const Duration(milliseconds: 480),
-      reverseTransitionDuration: const Duration(milliseconds: 360),
-      pageBuilder: (_, _, _) => const MusicPlayerPage(),
-      transitionsBuilder: (_, a, _, child) {
-        final t = CurvedAnimation(parent: a, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic);
-        return FadeTransition(
-          opacity: t,
-          child: SlideTransition(position: Tween(begin: const Offset(0, .08), end: Offset.zero).animate(t), child: child),
-        );
-      },
-    ));
+Future<void> openMusicPlayer(BuildContext context) => _pushPlayer(Navigator.of(context, rootNavigator: true));
+
+/// The full player's page while it is open (or opening).
+Route<void>? _playerRoute;
+
+Future<void> _pushPlayer(NavigatorState nav) {
+  final route = PageRouteBuilder<void>(
+    transitionDuration: const Duration(milliseconds: 480),
+    reverseTransitionDuration: const Duration(milliseconds: 360),
+    pageBuilder: (_, _, _) => const MusicPlayerPage(),
+    transitionsBuilder: (_, a, _, child) {
+      final t = CurvedAnimation(parent: a, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic);
+      return FadeTransition(
+        opacity: t,
+        child: SlideTransition(position: Tween(begin: const Offset(0, .08), end: Offset.zero).animate(t), child: child),
+      );
+    },
+  );
+  _playerRoute = route;
+  return nav.push(route);
+}
+
+/// The full player, from wherever you are, unless it is open already (a radio started from its
+/// own menu).
+void showMusicPlayer() {
+  if ((_playerRoute?.isActive ?? false) || MusicPlayerPage.isOpen) return;
+  final nav = rootNavigatorKey.currentState;
+  if (nav == null || MusicPlayer.instance.current == null) return;
+  unawaited(_pushPlayer(nav));
+}
+
+/// Songs you start (a row, a card, an album's Play, a radio): [start] starts them, and on a TV
+/// the full player comes up as they begin. Nothing else on a TV shows them playing: no bar
+/// floats over its pages, and Music's own sits at the top of its first page only (a tester's
+/// TV: "it just stays on the list of tracks whilst playing"). Elsewhere the mini player and
+/// Music's bar show them, and the page stays where it is.
+Future<void> playSongs(Future<void> Function() start) async {
+  final p = MusicPlayer.instance;
+  final before = p.queue;
+  var shown = !PlatformDetector.isTV();
+  // (a new queue: the songs asked for are on, or on their way. Some are fetched first.)
+  void started() {
+    if (shown || identical(p.queue, before) || p.current == null) return;
+    shown = true;
+    showMusicPlayer();
+  }
+
+  if (!shown) p.addListener(started);
+  try {
+    final going = start();
+    started();
+    await going;
+    started();
+  } finally {
+    p.removeListener(started);
+  }
+}
+
+/// [MusicPlayer.playQueue] for songs you picked: on a TV the player comes up ([playSongs]).
+Future<void> playTracks(List<MusicTrack> tracks, {int start = 0, bool shuffled = false}) =>
+    playSongs(() => MusicPlayer.instance.playQueue(tracks, start: start, shuffled: shuffled));
+
+/// OK (or a tap) on the song that is on now, in a list: on a TV its player comes up, and a
+/// paused song plays on; elsewhere it pauses or plays where it is, as always.
+void playOrShowCurrent() {
+  final p = MusicPlayer.instance;
+  if (!PlatformDetector.isTV()) {
+    unawaited(p.toggle());
+    return;
+  }
+  if (!p.playing && !p.resolving) unawaited(p.toggle());
+  showMusicPlayer();
+}
 
 class MusicCollection {
   const MusicCollection({required this.title, required this.subtitle, required this.cover, required this.tracks, this.artist});
@@ -165,12 +228,12 @@ class _MusicCollectionPageState extends State<MusicCollectionPage> {
                                       primary: true,
                                       icon: Icons.play_arrow_rounded,
                                       label: 'Play',
-                                      onTap: () => MusicPlayer.instance.playQueue(c.tracks),
+                                      onTap: () => playTracks(c.tracks),
                                     ),
                                     PillButton(
                                       icon: Icons.shuffle_rounded,
                                       label: 'Shuffle',
-                                      onTap: () => MusicPlayer.instance.playQueue(c.tracks, shuffled: true),
+                                      onTap: () => playTracks(c.tracks, shuffled: true),
                                     ),
                                   ]),
                                 ],
@@ -302,12 +365,12 @@ class _MusicArtistPageState extends State<MusicArtistPage> {
                                   primary: true,
                                   icon: Icons.play_arrow_rounded,
                                   label: 'Play',
-                                  onTap: () => MusicPlayer.instance.playQueue(tracks),
+                                  onTap: () => playTracks(tracks),
                                 ),
                                 PillButton(
                                   icon: Icons.shuffle_rounded,
                                   label: 'Shuffle',
-                                  onTap: () => MusicPlayer.instance.playQueue(tracks, shuffled: true),
+                                  onTap: () => playTracks(tracks, shuffled: true),
                                 ),
                               ]),
                             ],
@@ -394,10 +457,10 @@ Widget albumTile(BuildContext context, MusicAlbum a, {String? artist}) => CoverT
       ].join(' · '),
       cover: a.coverUrl,
       onTap: () => openAlbum(context, a.id, title: a.title, cover: a.coverUrl),
-      onPlay: () async {
+      onPlay: () => playSongs(() async {
         final d = await MusicService.instance.fetchAlbumDetails(a.id);
-        if (d != null) MusicPlayer.instance.playQueue(d.tracks);
-      },
+        if (d != null) unawaited(MusicPlayer.instance.playQueue(d.tracks));
+      }),
     );
 
 Widget playlistTile(BuildContext context, MusicPlaylist p) => CoverTile(
@@ -405,10 +468,10 @@ Widget playlistTile(BuildContext context, MusicPlaylist p) => CoverTile(
       subtitle: [if (p.creatorName.isNotEmpty) p.creatorName, '${p.trackCount} tracks'].join(' · '),
       cover: p.coverUrl,
       onTap: () => openPlaylist(context, p.id, title: p.title, cover: p.coverUrl),
-      onPlay: () async {
+      onPlay: () => playSongs(() async {
         final d = await MusicService.instance.fetchPlaylistDetails(p.id);
-        if (d != null) MusicPlayer.instance.playQueue(d.tracks);
-      },
+        if (d != null) unawaited(MusicPlayer.instance.playQueue(d.tracks));
+      }),
     );
 
 /// Same recipe as the details pages: the artwork blurred and muted under the whole page, fading

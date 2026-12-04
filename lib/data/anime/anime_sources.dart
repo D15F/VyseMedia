@@ -36,6 +36,12 @@ import '../subtitles/subtitles.dart' show SubtitleTrack, subtitleTrack;
 /// * Aniflix / Aniflix Dub: api.aniflix.uno, by AniList id: the sites it gathers that play
 ///   straight (AniKoto, MegaPlay's files; AniPM, for the dub).
 ///
+/// Added 2 Dec 2026 (from the providers engine behind the Oscar server's downloads):
+/// * AnimeGG / AnimeGG Dub: animegg.org, by title. MP4 files in each size; the sub has English
+///   subtitles in the picture.
+/// * AnimeSalt: animesalt.cx, by title; its own player. Hindi dubs, often Tamil and Telugu too.
+/// * AnimeWorld: animeworld.ac, by title. Italian subtitles in the picture (or an Italian dub).
+///
 /// Gone, or now only letting their own pages in (left that way):
 /// TryEmbed and VidNest (signed requests and one-time nonces), AniDB (its site
 /// was replaced), AniNeko and Dulo (down), Luna, AniHQ and ani.pm (Cloudflare's browser check).
@@ -92,6 +98,11 @@ const animeServers = [
   // not asked for in the background)
   AnimeServer('Aniflix', _aniflixSub, note: 'Japanese audio · subtitles'),
   AnimeServer('Aniflix Dub', _aniflixDub, note: 'English dub', audio: 'English'),
+  // (added 2 Dec 2026, from the providers engine on the Oscar server)
+  AnimeServer('AnimeGG', _animeggSub, note: 'Japanese audio · English subtitles burnt in'),
+  AnimeServer('AnimeGG Dub', _animeggDub, note: 'English dub', audio: 'English'),
+  AnimeServer('AnimeSalt', _animeSalt, note: 'Hindi dub · more languages', audio: 'Hindi'),
+  AnimeServer('AnimeWorld', _animeWorld, note: 'Japanese audio · Italian subtitles burnt in'),
   // ReCloud last: its CDN is slow and its separate audio rendition often stalls
   AnimeServer('ReCloud', _kitsuneSub, note: 'Japanese audio · subtitles', subtitles: true),
   AnimeServer('ReCloud Dub', _kitsuneDub, note: 'English dub', audio: 'English', subtitles: true),
@@ -127,7 +138,7 @@ Future<String> _get(String url, {String? referer, Map<String, String> headers = 
 
 /// [extra]: more the host wants with each request (ANV's cookie).
 StreamSource _source(String server, String url, String referer, String origin,
-        {String? audio, List<({String label, String url})> qualities = const [], Map<String, String> extra = const {}}) =>
+        {String? audio, List<({String label, String url})> qualities = const [], Map<String, String> extra = const {}, bool? hls}) =>
     StreamSource(
       url: url,
       server: server,
@@ -135,7 +146,7 @@ StreamSource _source(String server, String url, String referer, String origin,
       referrer: referer,
       userAgent: _ua,
       headers: {'Referer': referer, 'Origin': origin, 'User-Agent': _ua, ...extra},
-      hls: !url.contains('.mp4'),
+      hls: hls ?? !url.contains('.mp4'),
       audio: audio,
       qualities: qualities,
     );
@@ -994,4 +1005,243 @@ Future<AnimeStream?> _aniflixFetch(String server, Anime a, int episode, {require
     }
   }
   return null;
+}
+
+/// What to type into a site's search for [a]: each Latin name with plain apostrophes, then its
+/// part before a colon (AnimeSalt finds "Frieren", and "Frieren: Beyond Journey's End", but
+/// nothing for "Frieren: Beyond Journey’s End" or "Sousou no Frieren").
+List<String> _siteSearches(Anime a) => {
+      for (final t in _latinTitles(a)) ...[
+        t.replaceAll(RegExp('[’‘`]'), "'"),
+        t.replaceAll(RegExp('[’‘`]'), "'").replaceAll(RegExp(r'\s*[:\-~–—].+$'), '').trim(),
+      ],
+    }.where((t) => t.isNotEmpty).take(5).toList();
+
+// ── AnimeGG / AnimeGG Dub: animegg.org, by title ──
+//
+// Its search lists shows as cards (a.mse, the name in an h2); an episode's page has a tab per
+// version (subbed, dubbed), each an embed page whose videoSources list the MP4 files by size.
+// Both servers read one lookup.
+
+const _gg = 'https://www.animegg.org';
+final _ggAnswers = <String, ({DateTime at, Future<Map<bool, List<({String label, String url})>>> answer})>{};
+
+Future<AnimeStream?> _animeggSub(Anime a, int episode) => _animegg('AnimeGG', a, episode, dub: false);
+Future<AnimeStream?> _animeggDub(Anime a, int episode) => _animegg('AnimeGG Dub', a, episode, dub: true);
+
+Future<AnimeStream?> _animegg(String server, Anime a, int episode, {required bool dub}) async {
+  final key = '${a.id}/$episode';
+  final kept = _ggAnswers[key];
+  final answer = kept != null && DateTime.now().difference(kept.at) < const Duration(minutes: 5)
+      ? kept.answer
+      : (_ggAnswers[key] = (at: DateTime.now(), answer: _ggLookup(a, episode))).answer;
+  final sizes = (await answer)[dub] ?? const [];
+  if (sizes.isEmpty) return null;
+  final start = sizes.where((s) => s.label == '1080p').firstOrNull ?? sizes.first;
+  return AnimeStream(_source(server, start.url, '$_gg/', _gg, audio: dub ? 'English' : null, qualities: sizes.length > 1 ? sizes : const [], hls: false));
+}
+
+Future<Map<bool, List<({String label, String url})>>> _ggLookup(Anime a, int episode) async {
+  String text(String s) => _unescapeHtml(s.replaceAll(RegExp('<[^>]+>'), '').replaceAll('&#039;', "'")).trim();
+  final found = <String, ({List<String> names, int? year})>{};
+  for (final t in _siteSearches(a)) {
+    try {
+      final html = await _get('$_gg/search/?q=${Uri.encodeQueryComponent(t)}', referer: '$_gg/');
+      for (final card in RegExp(r'<a\b[^>]*?class="mse"[\s\S]*?</a>').allMatches(html)) {
+        final slug = RegExp(r'href="/series/([^"/?#]+)"').firstMatch(card[0]!)?.group(1);
+        if (slug == null) continue;
+        final h2 = RegExp(r'<h2>([\s\S]*?)</h2>').firstMatch(card[0]!)?.group(1);
+        found.putIfAbsent(slug, () => (names: [h2 != null ? text(h2) : slug.replaceAll('-', ' ')], year: null));
+      }
+    } catch (_) {}
+    final want = {for (final x in _allTitles(a)) _plain(x)};
+    if (found.values.any((f) => f.names.any((n) => want.contains(_plain(n))))) break;
+  }
+  final slug = pickAnimeTitle(a, found);
+  if (slug == null) return const {};
+  List<({String id, bool dub})> tabs(String html) => [
+        for (final m in RegExp('<a\\b[^>]*data-toggle="tab"[^>]*data-id=\'(\\d+)\'[^>]*data-version="(subbed|dubbed)"[^>]*>').allMatches(html))
+          (id: m[1]!, dub: m[2] == 'dubbed'),
+      ];
+  var servers = <({String id, bool dub})>[];
+  try {
+    servers = tabs(await _get('$_gg/$slug-episode-$episode', referer: '$_gg/series/$slug'));
+  } catch (_) {}
+  if (servers.isEmpty) {
+    // the episode's own address isn't always the show's slug: the show's list has it
+    final list = await _get('$_gg/series/$slug', referer: '$_gg/');
+    String? page;
+    for (final m in RegExp(r'<a\b[^>]*?class="anm_det_pop"[^>]*?>').allMatches(list)) {
+      final s = RegExp(r'href="/([^"/?#]+)"').firstMatch(m[0]!)?.group(1) ?? '';
+      if (RegExp(r'-episode-(\d+)$').firstMatch(s)?.group(1) == '$episode') {
+        page = s;
+        break;
+      }
+    }
+    if (page == null) return const {};
+    servers = tabs(await _get('$_gg/$page', referer: '$_gg/series/$slug'));
+  }
+  Future<List<({String label, String url})>> files(String id) async {
+    final html = await _get('$_gg/embed/$id', referer: '$_gg/');
+    final raw = RegExp(r'var\s+videoSources\s*=\s*(\[[\s\S]*?\]);').firstMatch(html)?.group(1);
+    if (raw == null) return const [];
+    // (a JavaScript array: its keys unquoted, its strings in single quotes)
+    final list = json.decode(raw
+        .replaceAllMapped(RegExp(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:'), (x) => '${x[1]}"${x[2]}":')
+        .replaceAllMapped(RegExp(r":\s*'([^']*)'"), (x) => ': "${x[1]}"'));
+    final bySize = <String, String>{};
+    for (final f in (list as List).whereType<Map>()) {
+      final file = '${f['file'] ?? ''}';
+      if (file.isEmpty) continue;
+      final h = int.tryParse(RegExp(r'\d+').stringMatch('${f['label'] ?? ''}') ?? '') ?? 0;
+      final label = h >= 2160 ? '2160p' : h >= 1080 ? '1080p' : h >= 720 ? '720p' : h >= 480 ? '480p' : h >= 360 ? '360p' : 'Auto';
+      bySize[label] = file.startsWith('http') ? file : '$_gg$file';
+    }
+    return [for (final q in const ['2160p', '1080p', '720p', '480p', '360p', 'Auto']) if (bySize[q] != null) (label: q, url: bySize[q]!)];
+  }
+
+  const none = <({String label, String url})>[];
+  final sub = servers.where((s) => !s.dub).firstOrNull, dub = servers.where((s) => s.dub).firstOrNull;
+  final got = await Future.wait([
+    sub == null ? Future.value(none) : files(sub.id).catchError((Object _) => none),
+    dub == null ? Future.value(none) : files(dub.id).catchError((Object _) => none),
+  ]);
+  return {false: got[0], true: got[1]};
+}
+
+// ── AnimeSalt: animesalt.cx, by title ──
+//
+// A WordPress site: its search lists series and films as articles; a series' episodes are
+// "<season>x<episode>" pages (a later season's list comes from its admin-ajax), each with its
+// player's frame, whose getVideo answer has the stream.
+
+const _salt = 'https://animesalt.cx';
+
+Future<AnimeStream?> _animeSalt(Anime a, int episode) async {
+  final movie = a.format == 'MOVIE';
+  // (it files every season under the show: a later season's AniList entry says which one)
+  final named = RegExp(r'season\s*(\d+)|(\d+)(?:st|nd|rd|th)\s+season', caseSensitive: false).firstMatch(_allTitles(a).join(' | '));
+  final season = int.tryParse(named?.group(1) ?? named?.group(2) ?? '') ?? 1;
+  final found = <String, ({List<String> names, int? year})>{};
+  final kinds = <String, String>{};
+  for (final t in _siteSearches(a)) {
+    try {
+      final html = await _get('$_salt/?s=${Uri.encodeQueryComponent(t)}', referer: '$_salt/');
+      for (final art in RegExp(r'<article[^>]*>([\s\S]*?)</article>').allMatches(html)) {
+        final body = art[1]!;
+        final link = RegExp(r'href="(https://animesalt\.[a-z]+/(series|movies)/([^/"]+)/?)"').firstMatch(body);
+        if (link == null || link[3] == 'page') continue;
+        final name = RegExp(r'class="entry-title"[^>]*>([^<]+)<').firstMatch(body)?.group(1)?.trim() ?? link[3]!.replaceAll('-', ' ');
+        final year = int.tryParse(RegExp(r'class="year"[^>]*>(\d{4})<').firstMatch(body)?.group(1) ?? '');
+        found.putIfAbsent(link[1]!, () => (names: [_unescapeHtml(name)], year: year));
+        kinds[link[1]!] = link[2]!;
+      }
+    } catch (_) {}
+    final want = {for (final x in _allTitles(a)) _plain(x)};
+    if (found.values.any((f) => f.names.any((n) => want.contains(_plain(n))))) break;
+  }
+  final wanted = {for (final e in found.entries) if (kinds[e.key] == (movie ? 'movies' : 'series')) e.key: e.value};
+  // (a later season is filed under the first season's year)
+  final url = pickAnimeTitle(season > 1 ? Anime(id: a.id, romaji: a.romaji, english: a.english, native: a.native, synonyms: a.synonyms) : a, wanted.isNotEmpty ? wanted : found);
+  if (url == null) return null;
+  var page = url;
+  if (!movie) {
+    final html = await _get(url, referer: '$_salt/');
+    final link = RegExp('href="(https://animesalt\\.[a-z]+/episode/[^"]*\\b${season}x$episode\\b[^"]*)"');
+    final seasons = [for (final m in RegExp(r'data-post="(\d+)"\s+data-season="(\d+)"').allMatches(html)) (post: m[1]!, season: int.parse(m[2]!))];
+    String? ep;
+    if (seasons.isEmpty) {
+      ep = link.firstMatch(html)?.group(1);
+    } else {
+      final s = seasons.where((s) => s.season == season).firstOrNull;
+      if (s != null) {
+        final list = await _get('${Uri.parse(url).origin}/wp-admin/admin-ajax.php?action=action_select_season&season=$season&post=${s.post}', referer: url);
+        ep = link.firstMatch(list)?.group(1);
+      }
+    }
+    if (ep == null) return null;
+    page = ep;
+  }
+  final html = await _get(page, referer: '$_salt/');
+  final frame = RegExp(r'src="(https://(?:as-cdn\d+\.top|ravok\.buzz)/video/([a-f0-9]+))"').firstMatch(html);
+  if (frame == null) return null;
+  final player = frame[1]!.split('/video/').first;
+  final r = await netClient
+      .post(Uri.parse('$player/player/index.php?data=${frame[2]}&do=getVideo'),
+          headers: {'User-Agent': _ua, 'Referer': '$_salt/', 'Origin': player, 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded'},
+          body: 'hash=${frame[2]}&r=${Uri.encodeQueryComponent('${Uri.parse(page).origin}/')}')
+      .timeout(const Duration(seconds: 12));
+  final d = json.decode(utf8.decode(r.bodyBytes, allowMalformed: true));
+  final stream = d is Map ? (d['videoSource'] ?? d['securedLink']) : null;
+  if (stream is! String || !stream.startsWith('http')) return null;
+  final origin = Uri.parse(stream).origin;
+  return AnimeStream(_source('AnimeSalt', stream, '$origin/', origin, audio: 'Hindi', hls: true));
+}
+
+// ── AnimeWorld: animeworld.ac, by title (Italian) ──
+//
+// Its filter page lists shows as a.name links (the Japanese name in data-jtitle); a show's page
+// has every episode's id, and its episode API answers with the file (the grabber link).
+
+const _aw = 'https://www.animeworld.ac';
+
+Future<AnimeStream?> _animeWorld(Anime a, int episode) async {
+  final found = <String, ({List<String> names, int? year})>{};
+  for (final t in _siteSearches(a)) {
+    try {
+      final html = await _get('$_aw/filter?keyword=${Uri.encodeQueryComponent(t)}', referer: '$_aw/');
+      for (final m in RegExp(r'<a\b([^>]*)>([\s\S]*?)</a>').allMatches(html)) {
+        final attrs = m[1]!;
+        if (!RegExp(r'''class=["'][^"']*\bname\b''').hasMatch(attrs)) continue;
+        final href = RegExp(r'''href=["']([^"']+)["']''').firstMatch(attrs)?.group(1);
+        if (href == null) continue;
+        final names = [
+          _unescapeHtml(m[2]!.replaceAll(RegExp('<[^>]+>'), '').replaceAll('&#039;', "'")).trim(),
+          _unescapeHtml(RegExp(r'''data-jtitle=["']([^"']*)["']''').firstMatch(attrs)?.group(1) ?? ''),
+        ];
+        // (an Italian dub is listed on its own, named "… (ITA)": the subbed one is wanted)
+        if (names.first.contains('(ITA)')) continue;
+        found.putIfAbsent(href, () => (names: names.where((n) => n.isNotEmpty).toList(), year: null));
+      }
+    } catch (_) {}
+    final want = {for (final x in _allTitles(a)) _plain(x)};
+    if (found.values.any((f) => f.names.any((n) => want.contains(_plain(n))))) break;
+  }
+  final href = pickAnimeTitle(a, found);
+  if (href == null) return null;
+  final watch = href.startsWith('http') ? href : '$_aw$href';
+  final page = await _get(watch, referer: '$_aw/');
+  final csrf = RegExp(r'''csrfToken\s*=\s*["']([^"']+)["']''', caseSensitive: false).firstMatch(page)?.group(1);
+  var id = (RegExp('data-episode-num=["\']$episode["\'][^>]*data-id=["\']([^"\']+)["\']', caseSensitive: false).firstMatch(page) ??
+          RegExp('data-id=["\']([^"\']+)["\'][^>]*data-episode-num=["\']$episode["\']', caseSensitive: false).firstMatch(page) ??
+          RegExp('data-number=["\']$episode["\'][^>]*data-id=["\']([^"\']+)["\']', caseSensitive: false).firstMatch(page))
+      ?.group(1);
+  if (id == null) {
+    for (final m in RegExp(r'''<a[^>]*data-id=["']([^"']+)["'][^>]*>([\s\S]*?)</a>''', caseSensitive: false).allMatches(page)) {
+      final t = m[2]!.replaceAll(RegExp('<[^>]+>'), '').trim();
+      if (t == '$episode' || t.contains('Ep $episode') || t.contains('Episode $episode')) {
+        id = m[1];
+        break;
+      }
+    }
+  }
+  if (id == null) return null;
+  final ask = {'X-Requested-With': 'XMLHttpRequest', 'Origin': _aw, 'CSRF-Token': ?csrf};
+  String? file;
+  for (final api in const ['info', 'server']) {
+    try {
+      final d = json.decode(await _get('$_aw/api/episode/$api?id=$id', referer: watch, headers: ask));
+      for (final k in const ['grabber', 'link']) {
+        final v = d is Map ? d[k] : null;
+        if (v is String && RegExp(r'^https?://', caseSensitive: false).hasMatch(v)) {
+          file = v;
+          break;
+        }
+      }
+    } catch (_) {}
+    if (file != null) break;
+  }
+  if (file == null) return null;
+  final dub = !RegExp(r'SUB[_-]?ITA', caseSensitive: false).hasMatch(file) && RegExp(r'[_-]ITA(?:[_.-]|$)', caseSensitive: false).hasMatch(file);
+  return AnimeStream(_source('AnimeWorld', file, '$_aw/', _aw, audio: dub ? 'Italian' : null, hls: RegExp(r'\.m3u8(\?|$)', caseSensitive: false).hasMatch(file)));
 }

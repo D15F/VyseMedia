@@ -6,6 +6,7 @@ import '../net.dart';
 import '../sources/addons.dart';
 import '../sources/plugins/plugin_catalogs.dart';
 import 'tmdb.dart';
+import 'unreleased.dart';
 
 const _ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
 
@@ -379,9 +380,10 @@ abstract final class MetaAddons {
       for (final r in refs) page(r.addon, r.catalog, search: q.trim()).catchError((Object _) => <Media>[]),
     ]);
     final seen = <String>{};
+    // (titles not out yet left out when Settings > Appearance > Unreleased titles says so)
     return [
       for (final (i, l) in lists.indexed)
-        for (final m in l)
+        for (final m in Unreleased.searching(l))
           if (seen.add(m.key)) (refs[i].catalog.type, m),
     ];
   }

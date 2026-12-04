@@ -7,6 +7,9 @@ import '../../core/nav.dart';
 import '../../core/theme.dart';
 import '../../data/manga/manga_library.dart';
 import '../../data/manga/plugin_comics.dart';
+import '../../data/manga/sites/manga_site.dart';
+import '../../data/manga/sites/site_comics.dart';
+import '../../data/manga/sites/site_list.dart';
 import '../../data/sources/addons.dart';
 import '../../data/sources/plugins/js_plugins.dart' show PluginCatalog;
 import '../../models/manga/manga.dart';
@@ -18,21 +21,33 @@ import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
 import 'manga_details_page.dart';
 import 'manga_reader_page.dart';
+import 'manga_sources_page.dart';
 
 Future<void> openManga(BuildContext context, Manga m, {String? heroTag}) =>
     Navigator.of(context).push(ShellRoute(child: MangaDetailsPage(manga: m, heroTag: heroTag)));
 
-/// Manga tab: search, tag filters, Continue reading + Favorites shelves, your comic plugins'
-/// shelves, then an endless cover grid. With a [source]: that comic plugin's lists (as the
-/// chips), its search, and the grid of the list picked.
+/// Manga tab: search, tag filters, Continue reading + Favorites shelves, then a slider for every
+/// source (the built-in one, your comic plugins, every site of Sources), each one's latest; a
+/// search there is a slider of each source's finds. With a [source] (a comic plugin), a [site]
+/// (one of Sources) or [builtIn]: its lists (as the chips), its search, and the grid of the list
+/// picked.
 class MangaPage extends StatefulWidget {
-  const MangaPage({super.key, this.initialTag, this.source});
+  const MangaPage({super.key, this.initialTag, this.source, this.site, this.builtIn = false, this.initialQuery});
+
+  /// The built-in source on its own (its slider's See all): its tags and its endless grid.
+  final bool builtIn;
+
+  /// Opens searching for this (a search slider's See all).
+  final String? initialQuery;
 
   /// Opens pre-filtered (tapping a tag on a details page).
   final String? initialTag;
 
   /// One of your comic plugins (its shelf's See all), browsed on its own.
   final ComicSource? source;
+
+  /// One of the manga sites (Sources), browsed on its own.
+  final MangaSite? site;
 
   @override
   State<MangaPage> createState() => _MangaPageState();
@@ -44,7 +59,7 @@ class _MangaPageState extends State<MangaPage> {
   Timer? _debounce;
 
   late String? _tag = widget.initialTag;
-  String _query = '';
+  late String _query = widget.initialQuery?.trim() ?? '';
   final _items = <Manga>[];
   final _ids = <String>{};
   int _page = 1;
@@ -57,11 +72,62 @@ class _MangaPageState extends State<MangaPage> {
   void initState() {
     super.initState();
     MangaFavorites.load();
+    MangaSites.load();
+    if (_query.isNotEmpty) _text.text = _query;
     _text.addListener(_onTyped);
     _scroll.addListener(() {
-      if (_scroll.position.extentAfter < 900) _loadMore();
+      if (!_home && _scroll.position.extentAfter < 900) _loadMore();
     });
-    _loadMore();
+    if (_home) {
+      if (_query.isNotEmpty) _searchAll();
+    } else {
+      _loadMore();
+    }
+  }
+
+  /// The Manga tab itself: every source's slider (none picked, no tag).
+  bool get _home => widget.source == null && widget.site == null && !widget.builtIn && _tag == null;
+
+  // ---- a search of every source: a slider of each one's finds, as they come ----
+
+  final _found = <({_Provider p, List<Manga> items})>[];
+  int _waiting = 0, _asked = 0, _searchGen = 0;
+
+  Future<void> _searchAll() async {
+    final gen = ++_searchGen;
+    final q = _query;
+    setState(() {
+      _found.clear();
+      _waiting = 0;
+      _asked = 0;
+    });
+    final providers = [..._providers(context, searching: true)];
+    // your comic plugins' searches too
+    try {
+      final plugins = await PluginComics.sources();
+      for (final c in plugins) {
+        if (c.search != null) providers.insert(1, _Provider.plugin(c));
+      }
+    } catch (_) {}
+    if (!mounted || gen != _searchGen) return;
+    setState(() => _waiting = _asked = providers.length);
+    var next = 0;
+    Future<void> worker() async {
+      while (next < providers.length) {
+        final p = providers[next++];
+        var l = const <Manga>[];
+        try {
+          l = await p.search!(q).timeout(const Duration(seconds: 30));
+        } catch (_) {}
+        if (!mounted || gen != _searchGen) return;
+        setState(() {
+          _waiting--;
+          if (l.isNotEmpty) _found.add((p: p, items: l));
+        });
+      }
+    }
+
+    await Future.wait([for (var w = 0; w < 10; w++) worker()]);
   }
 
   @override
@@ -81,6 +147,11 @@ class _MangaPageState extends State<MangaPage> {
     q = q.trim();
     if (q == _query) return;
     _query = q;
+    if (_home) {
+      if (_scroll.hasClients && _scroll.offset > 0) _scroll.jumpTo(0);
+      _query.isEmpty ? setState(() => _searchGen++) : _searchAll();
+      return;
+    }
     _restart();
   }
 
@@ -89,6 +160,12 @@ class _MangaPageState extends State<MangaPage> {
     _tag = tag;
     if (_query.isNotEmpty) _text.clear();
     _query = '';
+    _searchGen++;
+    if (_home) {
+      setState(() {});
+      if (_scroll.hasClients && _scroll.offset > 0) _scroll.jumpTo(0);
+      return;
+    }
     _restart();
   }
 
@@ -115,7 +192,12 @@ class _MangaPageState extends State<MangaPage> {
     });
     try {
       final s = widget.source;
-      final batch = s != null
+      final site = widget.site;
+      final batch = site != null
+          ? (_query.isNotEmpty
+                ? (site.searchable ? await SiteComics.search(site, _query, page: _page) : const <Manga>[])
+                : await SiteComics.page(site, _siteList(site), page: _page))
+          : s != null
           ? (_query.isNotEmpty
                 ? (s.search == null ? const <Manga>[] : await PluginComics.page(s, s.search!, page: _page, search: _query))
                 : await PluginComics.page(s, _list(s), page: _page))
@@ -142,6 +224,9 @@ class _MangaPageState extends State<MangaPage> {
   /// A comic plugin's list on show: the chip picked ([_tag] holds its name), else its first.
   PluginCatalog _list(ComicSource s) => s.shelves.where((c) => c.name == _tag).firstOrNull ?? s.shelves.first;
 
+  /// A site's list on show: the chip picked, else its first.
+  String _siteList(MangaSite s) => s.lists.contains(_tag) ? _tag! : s.lists.first;
+
   @override
   Widget build(BuildContext context) {
     final ff = Layout.of(context);
@@ -156,10 +241,11 @@ class _MangaPageState extends State<MangaPage> {
     };
     final browsing = _query.isEmpty;
     final source = widget.source;
-    // (a comic plugin's lists are its chips, the first picked to start with; no "All")
-    final tags = source != null ? [for (final c in source.shelves) c.name] : MangaService.availableTags;
-    final all = source == null;
-    final picked = source != null ? _list(source).name : _tag;
+    final site = widget.site;
+    // (a comic plugin's or a site's lists are its chips, the first picked to start with; no "All")
+    final tags = site != null ? (site.lists.length > 1 ? site.lists : const <String>[]) : source != null ? [for (final c in source.shelves) c.name] : MangaService.availableTags;
+    final all = source == null && site == null;
+    final picked = site != null ? _siteList(site) : source != null ? _list(source).name : _tag;
 
     return ColoredBox(
       color: VyseColors.bg,
@@ -172,16 +258,32 @@ class _MangaPageState extends State<MangaPage> {
               padding: EdgeInsets.fromLTRB(inset, top, right, 18),
               sliver: SliverToBoxAdapter(
                 child: SectionHeader(
-                  title: source?.name ?? _tag ?? 'Manga',
-                  subtitle: source != null
+                  title: site?.name ?? source?.name ?? _tag ?? (widget.builtIn ? _builtInName : 'Manga'),
+                  subtitle: site != null
+                      ? '${languageName(site.lang)} · ${site.id}'
+                      : widget.builtIn && _tag == null
+                      ? 'Built in · weebcentral.com'
+                      : source != null
                       ? 'From ${source.addon.name}'
                       : _tag == null
                       ? 'Read series, one chapter at a time'
                       : 'Manga tagged $_tag',
+                  trailing: _home
+                      ? PillButton(label: 'Sources', icon: Icons.travel_explore_rounded, onTap: () => openMangaSources(context))
+                      : site != null
+                      ? ValueListenableBuilder<List<String>>(
+                          valueListenable: MangaSites.pinned,
+                          builder: (context, pinned, _) => PillButton(
+                            label: pinned.contains(site.id) ? 'Pinned' : 'Pin',
+                            icon: pinned.contains(site.id) ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+                            onTap: () => MangaSites.togglePin(site),
+                          ),
+                        )
+                      : null,
                 ),
               ),
             ),
-            if (source == null || source.search != null)
+            if (site != null ? site.searchable : (source == null || source.search != null))
             SliverPadding(
               padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
               sliver: SliverToBoxAdapter(
@@ -195,7 +297,7 @@ class _MangaPageState extends State<MangaPage> {
                       child: VyseSearchField(
                         controller: _text,
                         hint: 'Search manga',
-                        busy: _loading && !browsing && _items.isEmpty,
+                        busy: _home ? _waiting > 0 && _found.isEmpty : _loading && !browsing && _items.isEmpty,
                         onSubmit: _search,
                       ),
                     ),
@@ -213,7 +315,7 @@ class _MangaPageState extends State<MangaPage> {
                     itemCount: tags.length + (all ? 1 : 0),
                     separatorBuilder: (_, _) => const SizedBox(width: 8),
                     itemBuilder: (_, i) => all && i == 0
-                        ? FilterChipPill(label: 'All', selected: _tag == null && browsing, onTap: () => _pickTag(null))
+                        ? FilterChipPill(label: widget.builtIn ? 'All' : 'Everything', selected: _tag == null && browsing, onTap: () => _pickTag(null))
                         : FilterChipPill(
                             label: tags[i - (all ? 1 : 0)],
                             selected: browsing && picked == tags[i - (all ? 1 : 0)],
@@ -223,28 +325,122 @@ class _MangaPageState extends State<MangaPage> {
                 ),
               ),
             const SliverToBoxAdapter(child: SizedBox(height: 26)),
-            if (source != null)
-              SliverToBoxAdapter(child: ShelfHeader(title: browsing ? picked ?? 'Browse' : 'Results for "$_query"'))
-            else if (browsing && _tag == null) ...[
+            if (_home && browsing) ...[
               SliverToBoxAdapter(child: _ContinueShelf(coverW: coverW)),
               SliverToBoxAdapter(child: _FavoritesShelf(coverW: coverW)),
-              SliverToBoxAdapter(child: _PluginShelves(coverW: coverW)),
-              SliverToBoxAdapter(child: ShelfHeader(title: 'Browse')),
-            ] else ...[
-              // your comic plugins' finds come first
-              if (!browsing) SliverToBoxAdapter(child: _PluginShelves(key: ValueKey('search/$_query'), coverW: coverW, query: _query)),
+              // every source's latest, one slider each, built as you reach it
+              ..._providerSliders(context, coverW),
+              SliverToBoxAdapter(child: SizedBox(height: pageBottom(context))),
+            ] else if (_home) ...[
+              SliverList.builder(
+                itemCount: _found.length,
+                itemBuilder: (context, i) => _providerShelf(context, _found[i].p, coverW, found: _found[i].items),
+              ),
+              SliverToBoxAdapter(child: _searchFooter()),
+              SliverToBoxAdapter(child: SizedBox(height: pageBottom(context))),
+            ] else if (source != null || site != null || widget.builtIn && _tag == null)
+              SliverToBoxAdapter(child: ShelfHeader(title: browsing ? picked ?? 'Browse' : 'Results for "$_query"'))
+            else
               SliverToBoxAdapter(child: ShelfHeader(title: browsing ? 'Browse' : 'Results for "$_query"')),
+            if (!_home) ...[
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(inset, 4, right, 0),
+                sliver: _grid(coverW),
+              ),
+              SliverToBoxAdapter(child: _footer()),
+              SliverToBoxAdapter(child: SizedBox(height: pageBottom(context))),
             ],
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(inset, 4, right, 0),
-              sliver: _grid(coverW),
-            ),
-            SliverToBoxAdapter(child: _footer()),
-            SliverToBoxAdapter(child: SizedBox(height: pageBottom(context))),
           ]),
         ),
       ]),
     );
+  }
+
+  static const _builtInName = 'WeebCentral';
+
+  /// Every source, the order its sliders go in: the built-in one, your pinned sites, then the
+  /// rest, English first, then each language (most sites first); 18+ ones only when shown.
+  List<_Provider> _providers(BuildContext context, {bool searching = false}) {
+    final adult = MangaSites.adult.value;
+    final pinned = MangaSites.pinned.value;
+    final langs = MangaSites.languages.map((l) => l.split('-').first).toSet().toList();
+    final at = {for (final (i, s) in MangaSites.all.indexed) s.id: i};
+    int rank(MangaSite s) {
+      final p = pinned.indexOf(s.id);
+      if (p >= 0) return p;
+      final l = s.lang.split('-').first;
+      return 1000 + (l == 'en' ? 0 : 1 + langs.indexOf(l)) * 1000 + at[s.id]!;
+    }
+
+    final sites = [for (final s in MangaSites.all) if ((adult || !s.nsfw) && (!searching || s.searchable)) s]..sort((a, b) => rank(a) - rank(b));
+    return [
+      _Provider(
+        key: 'builtin',
+        name: _builtInName,
+        list: 'Latest',
+        latest: () => mangaService.getManga(page: 1),
+        search: (q) => mangaService.searchManga(q, page: 1),
+        open: (q) => MangaPage(builtIn: true, initialQuery: q),
+      ),
+      for (final s in sites) _Provider.site(s),
+    ];
+  }
+
+  List<Widget> _providerSliders(BuildContext context, double coverW) => [
+        SliverToBoxAdapter(
+          child: _providerShelf(context, _providers(context).first, coverW),
+        ),
+        SliverToBoxAdapter(child: _PluginShelves(coverW: coverW)),
+        ValueListenableBuilder<List<String>>(
+          valueListenable: MangaSites.pinned,
+          builder: (context, _, _) => ValueListenableBuilder<bool>(
+            valueListenable: MangaSites.adult,
+            builder: (context, _, _) {
+              final all = _providers(context).skip(1).toList();
+              return SliverList.builder(itemCount: all.length, itemBuilder: (context, i) => _providerShelf(context, all[i], coverW));
+            },
+          ),
+        ),
+      ];
+
+  /// [p]'s slider: its first list, or what a search [found]; ending in a card that opens it.
+  Widget _providerShelf(BuildContext context, _Provider p, double coverW, {List<Manga>? found}) => Shelf<Object>(
+        key: ValueKey('provider/${p.key}/${found == null ? '' : '$_searchGen/$_query'}'),
+        title: found == null ? '${p.name} · ${p.list}' : 'Results from ${p.name}',
+        hideOnError: true,
+        load: () async {
+          final l = found ?? await p.latest();
+          return l.isEmpty ? const <Object>[] : <Object>[...l.take(19), p];
+        },
+        itemWidth: coverW,
+        itemHeight: coverW * 1.5 + 38,
+        itemBuilder: (context, item, _) => switch (item) {
+          final Manga m => MangaCard(
+            manga: m,
+            heroTag: 'manga/${p.key}/${m.id}',
+            onTap: () => openManga(context, m, heroTag: 'manga/${p.key}/${m.id}'),
+          ),
+          _ => _SeeAll(open: () => p.open(found == null ? null : _query), width: coverW, height: coverW * 1.5),
+        },
+      );
+
+  Widget _searchFooter() {
+    if (_waiting > 0) {
+      return Padding(
+        padding: const EdgeInsets.all(28),
+        child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2, color: VyseColors.accent)),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text('Searching ${_asked - _waiting} of $_asked sources…', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: VyseColors.textDim)),
+          ),
+        ]),
+      );
+    }
+    if (_found.isEmpty && _asked > 0) {
+      return EmptyState(icon: Icons.search_off_rounded, title: 'No results for "$_query"', body: 'None of the $_asked sources has it. Try another title.');
+    }
+    return const SizedBox(height: 12);
   }
 
   Widget _grid(double coverW) {
@@ -362,12 +558,11 @@ class _FavoritesShelf extends StatelessWidget {
 }
 
 /// Your comic plugins on the Manga page: a shelf of each one's first list, ending in a card that
-/// opens all of its lists; with a [query], what each one's search finds. A plugin that finds
-/// nothing, or fails, isn't shown.
+/// opens all of its lists. A plugin that finds nothing, or fails, isn't shown. (A search asks
+/// them with every other source.)
 class _PluginShelves extends StatelessWidget {
-  const _PluginShelves({super.key, required this.coverW, this.query});
+  const _PluginShelves({required this.coverW});
   final double coverW;
-  final String? query;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<List<Addon>>(
@@ -377,22 +572,18 @@ class _PluginShelves extends StatelessWidget {
       key: ValueKey(Object.hashAll([for (final a in addons) if (a.plugins) '${a.manifestUrl}${a.enabled}${a.comicsOff.join(',')}'])),
       future: PluginComics.sources(),
       builder: (context, snap) {
-        final q = query;
-        final sources = [
-          for (final s in snap.data ?? const <ComicSource>[])
-            if (q == null ? s.shelves.isNotEmpty : s.search != null) s,
-        ];
+        final sources = [for (final s in snap.data ?? const <ComicSource>[]) if (s.shelves.isNotEmpty) s];
         if (sources.isEmpty) return const SizedBox.shrink();
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             for (final s in sources)
               Shelf<Object>(
-                key: ValueKey('comics/${s.key}/${q ?? ''}'),
-                title: q == null ? '${s.name} · ${s.shelves.first.name}' : '${s.name} · results',
+                key: ValueKey('comics/${s.key}'),
+                title: '${s.name} · ${s.shelves.first.name}',
                 hideOnError: true,
                 load: () async {
-                  final l = q == null ? await PluginComics.page(s, s.shelves.first) : await PluginComics.page(s, s.search!, search: q);
+                  final l = await PluginComics.page(s, s.shelves.first);
                   return l.isEmpty ? const <Object>[] : <Object>[...l.take(19), s];
                 },
                 itemWidth: coverW,
@@ -403,7 +594,7 @@ class _PluginShelves extends StatelessWidget {
                     heroTag: 'manga/plugin/${s.key}/${m.id}',
                     onTap: () => openManga(context, m, heroTag: 'manga/plugin/${s.key}/${m.id}'),
                   ),
-                  _ => _AllOfSource(source: s, width: coverW, height: coverW * 1.5),
+                  _ => _SeeAll(open: () => MangaPage(source: s), width: coverW, height: coverW * 1.5),
                 },
               ),
           ],
@@ -413,10 +604,10 @@ class _PluginShelves extends StatelessWidget {
   );
 }
 
-/// The end of a comic plugin's shelf: all of its lists, on a page of its own.
-class _AllOfSource extends StatelessWidget {
-  const _AllOfSource({required this.source, required this.width, required this.height});
-  final ComicSource source;
+/// The end of a site's or comic plugin's shelf: all of its lists, on a page of its own.
+class _SeeAll extends StatelessWidget {
+  const _SeeAll({required this.open, required this.width, required this.height});
+  final Widget Function() open;
   final double width, height;
 
   @override
@@ -428,7 +619,7 @@ class _AllOfSource extends StatelessWidget {
         height: height,
         child: OutlineCard(
           label: 'See all',
-          onTap: () => Navigator.of(context).push(ShellRoute(child: MangaPage(source: source))),
+          onTap: () => Navigator.of(context).push(ShellRoute(child: open())),
           builder: (hovered) => ColoredBox(
             color: hovered ? VyseColors.surfaceHi : const Color(0xFF0D0F18),
             child: Column(
@@ -444,4 +635,37 @@ class _AllOfSource extends StatelessWidget {
       ),
     ],
   );
+}
+
+/// A source with a slider on the Manga page: the built-in one, a comic plugin, a site.
+class _Provider {
+  const _Provider({required this.key, required this.name, required this.list, required this.latest, this.search, required this.open});
+
+  factory _Provider.site(MangaSite s) => _Provider(
+        key: 'site/${s.id}',
+        name: s.name,
+        list: s.lists.first,
+        latest: () => SiteComics.page(s, s.lists.first),
+        search: s.searchable ? (q) => SiteComics.search(s, q) : null,
+        open: (q) => MangaPage(site: s, initialQuery: q),
+      );
+
+  factory _Provider.plugin(ComicSource c) => _Provider(
+        key: 'plugin/${c.key}',
+        name: c.name,
+        list: c.shelves.isEmpty ? 'Latest' : c.shelves.first.name,
+        latest: () => c.shelves.isEmpty ? Future.value(const <Manga>[]) : PluginComics.page(c, c.shelves.first),
+        search: c.search == null ? null : (q) => PluginComics.page(c, c.search!, search: q),
+        open: (q) => MangaPage(source: c, initialQuery: q),
+      );
+
+  final String key, name;
+
+  /// The list its slider shows.
+  final String list;
+  final Future<List<Manga>> Function() latest;
+  final Future<List<Manga>> Function(String query)? search;
+
+  /// Its own page (searching for a query, from a search's slider).
+  final Widget Function(String? query) open;
 }

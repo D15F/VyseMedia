@@ -39,10 +39,10 @@ void main() {
       await Bed.down(t);
     }
     expect(Bed.focused(), contains('Playback'));
-    expect(find.text('Streaming mode'), findsNothing, reason: 'moving along the tabs does not switch them');
+    expect(find.text('Quality and sound'), findsNothing, reason: 'moving along the tabs does not switch them');
     await Bed.ok(t);
     await Bed.settle(t, rounds: 3);
-    expect(find.text('Streaming mode'), findsOneWidget, reason: 'OK shows the tab');
+    expect(find.text('Quality and sound'), findsOneWidget, reason: 'OK shows the tab: its parts');
     expect(Bed.focused(), contains('Playback'), reason: 'and focus stays on it');
     await Bed.right(t);
     expect(Bed.focused(), isNot(contains('_SideItem')), reason: 'Right goes into what the tab shows');
@@ -57,8 +57,7 @@ void main() {
   }, variant: screen);
 
   testWidgets('a switch flips with OK and a choice is picked with OK; both stick', (t) async {
-    await openSettings(t, 'Playback');
-    await Bed.right(t);
+    await openSettings(t, 'Playback', part: 'Episodes');
     final was = AppSettings.autoNext.value;
     await _downTo(t, 'Auto next episode');
     expect(Bed.focused(), contains('_Switch'));
@@ -88,7 +87,7 @@ void main() {
   }, variant: screen);
 
   testWidgets('the navbar’s order: Move down moves the row and focus goes with it', (t) async {
-    await openSettings(t, 'Appearance');
+    await openSettings(t, 'Appearance', part: 'Navigation');
     final first = NavLayout.all.first;
     final second = NavLayout.all[1];
     await Bed.dpadMode(t);

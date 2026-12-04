@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/baked_gradient.dart';
 import '../../core/layout.dart';
+import '../../core/nav.dart' show openDetails;
 import '../../core/theme.dart';
 import '../../core/tv_theme.dart';
 import '../../data/catalog/tmdb.dart';
@@ -16,6 +19,7 @@ import '../../widgets/media_rows.dart' show CardName, ShelfHeader, coverWidth, d
 import '../../widgets/tv.dart' show TvCard;
 import '../../widgets/watched_marks.dart';
 import 'up_next.dart';
+import '../../core/interface_scale.dart' show InterfaceScale;
 
 /// "Continue watching": what's half watched, newest first, and shows whose episode was watched to
 /// the end, with the next one when it's out ("Up next"). Hidden when there's nothing.
@@ -189,6 +193,7 @@ class _ResumeCardState extends State<_ResumeCard> {
     openPlayer(
       context,
       e.media,
+      again: true, // (Streaming mode off: on the source it played from last time)
       // (Up next: from its start; nothing of it was played)
       episode: widget.next ?? (e.season != null && e.episode != null ? PlayerEpisode(season: e.season!, number: e.episode!, name: e.episodeName) : null),
     );
@@ -231,14 +236,17 @@ class _ResumeCardState extends State<_ResumeCard> {
       useRootNavigator: true,
       color: VyseColors.surfaceHi,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: VyseColors.stroke)),
-      position: RelativeRect.fromLTRB(p.dx, p.dy, p.dx, p.dy),
+      position: RelativeRect.fromLTRB(InterfaceScale.inApp(p).dx, InterfaceScale.inApp(p).dy, InterfaceScale.inApp(p).dx, InterfaceScale.inApp(p).dy),
       items: [
         item('watched', Icons.check_circle_outline_rounded, 'Mark as watched'),
         item('remove', Icons.close_rounded, 'Remove from Continue watching'),
+        item('details', Icons.info_outline_rounded, widget.entry.media.isTv ? 'Go to show' : 'Go to film'),
       ],
     );
     if (!mounted) return;
     switch (choice) {
+      case 'details':
+        unawaited(openDetails(context, widget.entry.media));
       case 'watched':
         _watched();
       case 'remove':

@@ -31,7 +31,9 @@ Future<void> openProfile(WidgetTester t) async {
 const settingsTabs = ['Account', 'Party profile', 'Appearance', 'Addons', 'Sources', 'Debrid', 'Playback', 'Subtitles', 'About', 'Danger Zone'];
 
 /// Opens settings on [tab].
-Future<void> openSettings(WidgetTester t, String tab) async {
+/// Settings, on [tab]; [part]: and into that part of it (Playback and Appearance are lists of
+/// parts you open one at a time, since 2026-12-04).
+Future<void> openSettings(WidgetTester t, String tab, {String? part}) async {
   await openProfile(t);
   final control = find.descendant(of: find.byType(ProfilePage), matching: find.widgetWithText(Pressable, tab));
   if (OnScreens.current.size.width < 640) {
@@ -41,6 +43,7 @@ Future<void> openSettings(WidgetTester t, String tab) async {
     await t.pump(const Duration(milliseconds: 300));
   }
   await pressOn(t, control.first);
+  if (part != null) await pressOn(t, find.descendant(of: find.byType(ProfilePage), matching: find.widgetWithText(Pressable, part)).first);
 }
 
 final Map<String, Opener> phase8Pages = {

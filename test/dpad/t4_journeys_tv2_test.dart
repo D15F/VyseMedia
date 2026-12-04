@@ -189,7 +189,7 @@ void main() {
   testWidgets('Settings > Playback > Skip buttons: each kind is on or off by itself with OK; one turned off is not offered', (t) async {
     AppSettings.skipButtonsOff.set('');
     addTearDown(() => AppSettings.skipButtonsOff.set(''));
-    await openSettings(t, 'Playback');
+    await openSettings(t, 'Playback', part: 'Episodes');
     expect(find.text('Skip buttons'), findsOneWidget);
     Finder chip(String name) => find.ancestor(of: find.text(name), matching: find.byType(Pressable)).first;
     await Bed.dpadMode(t);

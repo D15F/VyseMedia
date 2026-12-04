@@ -7,7 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../anime/anime_page.dart';
 import '../party/watch_start.dart';
-import '../player/player_episodes.dart' show AnimeEpisodeStore, EpisodeStore;
+import '../player/player_episodes.dart' show AnimeEpisodeStore, EpisodeInfo, EpisodeStore;
 import '../home/up_next.dart';
 import '../player/player_page.dart';
 
@@ -21,7 +21,9 @@ import '../../data/anime/anilist.dart';
 import '../../data/playback/watch_progress.dart';
 import '../../data/app_settings.dart';
 import '../../data/catalog/discover.dart';
+import '../../data/catalog/franchise.dart';
 import '../../data/catalog/meta_addons.dart';
+import '../../data/catalog/random_episode.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../dpad/dpad_traversal.dart';
 import '../../dpad/focus_chrome.dart' show FocusRingTarget;
@@ -51,7 +53,22 @@ class DetailsPage extends StatefulWidget {
 
 class _DetailsPageState extends State<DetailsPage> {
   final _scroll = ScrollController();
-  late Future<MediaDetails> _details = HomeFeed.instance.details(widget.media);
+  late Future<MediaDetails> _details = _load();
+
+  /// A film's whole series (Settings > Appearance > Complete franchise), once it is worked out:
+  /// its Franchise tab. Null: none, or not yet.
+  Franchise? _franchise;
+
+  Future<MediaDetails> _load() {
+    final f = HomeFeed.instance.details(widget.media);
+    f.then((d) {
+      if (!AppSettings.franchise.value) return;
+      Franchises.of(d).then((x) {
+        if (mounted && x != null) setState(() => _franchise = x);
+      }, onError: (Object _) {});
+    }, onError: (Object _) {});
+    return f;
+  }
 
   /// Which section tab is open below the header (null = the first one).
   String? _section;
@@ -115,7 +132,7 @@ class _DetailsPageState extends State<DetailsPage> {
                         ),
                         SizedBox(height: phone ? 28 : 34),
                         if (snap.hasError)
-                          _LoadError(onRetry: () => setState(() => _details = HomeFeed.instance.details(widget.media)))
+                          _LoadError(onRetry: () => setState(() => _details = _load()))
                         else if (d == null)
                           const _CastSkeleton()
                         else
@@ -178,6 +195,8 @@ class _DetailsPageState extends State<DetailsPage> {
     final inset = Layout.inset(context);
     final right = ff == FormFactor.phone ? 16.0 : 40.0;
     String count(int n, String one) => '$n ${n == 1 ? one : '${one}s'}';
+    // (Settings > Appearance > Complete franchise; a collection's own page lists its films already)
+    final franchise = AppSettings.franchise.value && d.parts.isEmpty && !d.media.isTv ? _franchise : null;
 
     final tabs = <(String, Widget)>[
       // a collection (TMDB Collections and the like): its films, each opening a page of its own
@@ -227,6 +246,27 @@ class _DetailsPageState extends State<DetailsPage> {
             itemBuilder: (_, v, _) => _VideoCard(video: v),
           ),
         ),
+      // every film of its series, numbered in release order, this one marked (beside More like
+      // this, which stays as it was)
+      if (franchise != null)
+        (
+          'Franchise',
+          Shelf<Media>(
+            title: '${franchise.name.isEmpty ? 'The whole series' : franchise.name} · ${count(franchise.films.length, 'film')}, in release order',
+            load: () async => franchise.films,
+            maxItems: 60,
+            itemWidth: posterW,
+            itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context, subtitle: true) : CardName.height),
+            spacing: gap,
+            itemBuilder: (_, m, i) => _FranchiseCard(
+              media: m,
+              number: i + 1,
+              viewing: m.key == d.media.key,
+              crossover: franchise.crossovers.contains(m.key),
+              heroTag: 'franchise/${d.media.key}/${m.key}',
+            ),
+          ),
+        ),
       if (d.recommendations.isNotEmpty)
         (
           'More like this',
@@ -260,9 +300,11 @@ class _DetailsPageState extends State<DetailsPage> {
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             // the tabs: one row to a D-pad, entered on the tab that is showing
+            // (each tab keyed by its name: one that comes in later, as Franchise does, takes no
+            // other's place, nor its focus)
             child: DpadRail(child: Row(children: [
               for (final (i, t) in tabs.indexed)
-                _SectionTab(label: t.$1, selected: i == sel, onTap: () => setState(() => _section = t.$1)),
+                _SectionTab(key: ValueKey(t.$1), label: t.$1, selected: i == sel, onTap: () => setState(() => _section = t.$1)),
             ])),
           ),
         ),
@@ -284,7 +326,7 @@ class _DetailsPageState extends State<DetailsPage> {
 
 /// Underlined text tab for the sections under the header.
 class _SectionTab extends StatelessWidget {
-  const _SectionTab({required this.label, required this.selected, required this.onTap});
+  const _SectionTab({super.key, required this.label, required this.selected, required this.onTap});
   final String label;
   final bool selected;
   final VoidCallback onTap;
@@ -857,6 +899,8 @@ class _Actions extends StatelessWidget {
             seasons: marked,
             episodes: (n) async => [for (final e in await store.season(n)) if (!e.upcoming) e.toMark()],
           ),
+        // a random episode out so far, from the same seasons (no specials)
+        if (media.isTv && !media.anime && marked.isNotEmpty) _RandomEpisode(media: media, seasons: marked, store: store),
         _RoundAction(
           icon: Icons.groups_outlined,
           tooltip: 'Watch party',
@@ -865,6 +909,49 @@ class _Actions extends StatelessWidget {
       ],
     );
   }
+}
+
+/// "Random episode" beside a show's Play: any episode out so far, every one with the same
+/// chance, played as its own Play in the episode list plays it. For a show where any episode
+/// will do.
+class _RandomEpisode extends StatefulWidget {
+  const _RandomEpisode({required this.media, required this.seasons, required this.store});
+  final Media media;
+
+  /// The seasons to pick from (a TMDB show's specials left out).
+  final List<Season> seasons;
+  final EpisodeStore store;
+
+  @override
+  State<_RandomEpisode> createState() => _RandomEpisodeState();
+}
+
+class _RandomEpisodeState extends State<_RandomEpisode> {
+  bool _busy = false;
+
+  Future<void> _pick() async {
+    if (_busy) return;
+    _busy = true;
+    final media = widget.media;
+    (Season, EpisodeInfo)? pick;
+    try {
+      // out: aired by today (a TMDB episode with no date has not aired; an addon's often has none)
+      pick = await randomEpisode<EpisodeInfo>(widget.seasons, widget.store.season, (e) => !e.upcoming && (e.aired != null || media.isAddon));
+    } catch (_) {}
+    _busy = false;
+    if (!mounted) return;
+    if (pick == null) {
+      showToast(context, const Text("Couldn't pick an episode", style: TextStyle(fontSize: 13)), icon: Icons.error_outline);
+      return;
+    }
+    final (season, e) = pick;
+    openPlayer(context, media, episode: PlayerEpisode(season: season.number, number: e.number, name: e.name, runtime: e.runtime));
+  }
+
+  // (round, as Watch party is: a pill more would put the buttons on two lines on a TV, and Down
+  // from Play would no longer reach the tabs)
+  @override
+  Widget build(BuildContext context) => _RoundAction(icon: Icons.shuffle_rounded, tooltip: 'Random episode', onTap: _pick);
 }
 
 Future<void> _open(BuildContext context, String url) async {
@@ -1191,6 +1278,45 @@ class _StudioLink extends StatelessWidget {
 }
 
 // ───────────────────────── Rows ─────────────────────────
+
+/// A film in the Franchise row: its number in release order in the corner, its year (or that it
+/// isn't out yet, or is a crossover) under it, and "Viewing" on the film whose page this is, or a
+/// tick on one you have watched.
+class _FranchiseCard extends StatelessWidget {
+  const _FranchiseCard({required this.media, required this.number, required this.viewing, required this.crossover, required this.heroTag});
+  final Media media;
+  final int number;
+  final bool viewing;
+  final bool crossover;
+  final String heroTag;
+
+  @override
+  Widget build(BuildContext context) {
+    final year = media.year ?? 'Not out yet';
+    return PosterCard(
+      media: media,
+      heroTag: heroTag,
+      named: true,
+      rank: number,
+      detail: crossover ? '$year · Crossover' : year,
+      badge: viewing
+          ? Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(color: Colors.black.withValues(alpha: .72), borderRadius: BorderRadius.circular(4)),
+              child: const Text('Viewing', style: TextStyle(fontSize: 11, height: 1.2, fontWeight: FontWeight.w800, color: Colors.white)),
+            )
+          : ValueListenableBuilder<List<WatchEntry>>(
+              valueListenable: WatchProgress.entries,
+              builder: (context, _, _) => WatchProgress.isSeen(media)
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: .55)),
+                      child: const WatchedTick(seen: true),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+    );
+  }
+}
 
 class _CastTile extends StatelessWidget {
   const _CastTile({required this.member, required this.heroTag});

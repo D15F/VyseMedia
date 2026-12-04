@@ -9,6 +9,7 @@ import 'data/audiobooks/audiobook_player.dart' show AudiobookPlayer;
 import 'data/discord/discord_presence.dart' show DiscordPresence;
 import 'data/playback/now_playing.dart';
 import 'data/manga/manga_library.dart' show MangaFavorites, MangaHistory;
+import 'data/manga/sites/site_list.dart' show MangaSites;
 import 'data/party/alerts.dart' show PartyAlerts;
 import 'data/party/dms.dart' show Dms;
 import 'data/party/friends.dart' show Friends;
@@ -46,6 +47,7 @@ import 'core/logs/perf.dart';
 import 'core/theme.dart';
 import 'core/tv_theme.dart' show tvLook;
 import 'dpad/dpad_root.dart';
+import 'dpad/gamepad.dart';
 import 'dpad/input_mode_tracker.dart';
 import 'core/platform/apple_tv.dart';
 import 'core/platform/device_performance.dart';
@@ -56,6 +58,8 @@ import 'core/platform/tv_secrets.dart';
 import 'core/platform/webos_window.dart';
 import 'screens/home/up_next.dart' show UpNext;
 import 'screens/shell/intro_screen.dart';
+import 'data/profiles/profiles.dart';
+import 'widgets/section_chrome.dart' show NetImage;
 import 'services/iptv/iptv_settings.dart';
 
 /// Phones: no status bar or navigation buttons. A swipe from the edge shows them for a moment
@@ -69,6 +73,8 @@ Future<void> main() async {
   // Apple TV: the plugins Flutter's tool does not register there, and the rest of what an
   // Apple TV needs first (core/platform/apple_tv.dart)
   AppleTv.install();
+  // the profile picked last time is put in place before anything reads its data
+  await Profiles.prepare();
   // Android TV and Google TV: known before anything is drawn, so the app opens in D-pad mode
   // there, with the ring on its first control (an LG, a Samsung and an Apple TV likewise)
   if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android || LinuxTv.isTv || AppleTv.isTv)) {
@@ -222,7 +228,10 @@ Future<void> main() async {
     if (isMacNative) windowManager.addListener(_MacFullScreenWatch());
   }
 
+  NetImage.headersFor = MangaSites.headersFor;
   runApp(const VyseApp());
+  // game controllers, as the remote's keys (Settings can turn them off)
+  Gamepad.instance.start();
   // (an LG TV: the remote's Back key is asked for again once the first page is up)
   if (WebOS.isTv) WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(WebosWindow.keepBackKey()));
   // (an Android TV: a renderer picked in Settings drew, so it stays picked)

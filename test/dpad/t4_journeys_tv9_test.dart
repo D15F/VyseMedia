@@ -164,7 +164,7 @@ void main() {
     expect(kept(), isNot(contains('SECRET123')));
 
     // Settings > Playback on a TV: the recent playbacks, and this one's card
-    await openSettings(t, 'Playback');
+    await openSettings(t, 'Playback', part: 'Player');
     await Bed.settle(t, rounds: 2);
     expect(find.text('Recent playbacks'), findsOneWidget);
     expect(find.textContaining('Handed to mpv'), findsOneWidget);

@@ -9,6 +9,8 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME}
   "main.cc"
   "my_application.cc"
+  # VyseTV: game controllers (lib/dpad/gamepad.dart)
+  "gamepads.cc"
   # The player (linux/runner/mpv)
   "mpv/mpv_player.cc"
   "mpv/mpv_plugin.cc"

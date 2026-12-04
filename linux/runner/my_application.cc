@@ -9,6 +9,7 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "gamepads.h"
 #include "mpv/mpv_plugin.h"
 
 // The player: on Wayland the video is a wl_subsurface stacked *below* this
@@ -40,6 +41,8 @@ static bool enable_video_plane_transparency(GtkWindow* window, FlView* view) {
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  // game controllers (gamepads.h)
+  VyseGamepads* gamepads;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -115,6 +118,13 @@ static void my_application_activate(GApplication* application) {
   mpv_audio_listener_plugin_register_with_registrar(
       fl_plugin_registry_get_registrar_for_plugin(FL_PLUGIN_REGISTRY(view), "MpvAudioListenerPlugin"));
 
+  // Game controllers (lib/dpad/gamepad.dart), read once the app turns them on
+  if (self->gamepads == nullptr) {
+    g_autoptr(FlPluginRegistrar) gamepads_registrar =
+        fl_plugin_registry_get_registrar_for_plugin(FL_PLUGIN_REGISTRY(view), "VyseGamepads");
+    self->gamepads = vyse_gamepads_new(fl_plugin_registrar_get_messenger(gamepads_registrar), window);
+  }
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -160,6 +170,10 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  if (self->gamepads != nullptr) {
+    vyse_gamepads_free(self->gamepads);
+    self->gamepads = nullptr;
+  }
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

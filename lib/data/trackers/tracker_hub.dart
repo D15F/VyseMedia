@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/widgets.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/logs/app_logger.dart';
 import '../anime/anilist.dart' show Anime;
 import '../app_settings.dart';
 import '../catalog/tmdb.dart' show Media, MyList;
@@ -22,11 +25,14 @@ import 'watched_sync.dart';
 
 /// One player's live session with the scrobbling services.
 class _Session {
-  _Session(this.ref, this.startPct) : furthest = startPct, pct = startPct;
+  _Session(this.ref, this.startPct, this.length, {required this.already}) : furthest = startPct, pct = startPct;
   final MediaRef ref;
   final double startPct; // where it opened (a resume near the end isn't a new watch)
+  final bool already; // carrying on with a watch the services were already told of
+  Duration length;
   double pct;
   double furthest;
+  Duration played = Duration.zero; // actually played in this session (not jumped over)
   bool told = false; // a start has gone out
   bool playingThere = false; // the services think it's playing
   bool finishedQueued = false;
@@ -35,6 +41,22 @@ class _Session {
   Duration lastPos = Duration.zero;
   DateTime? lastAt;
   bool lastPlaying = false;
+
+  /// Something the services hear about at all: not the rest of a watch already counted, and
+  /// not a look at the end of something finished.
+  bool get watch => !already && startPct < TrackerHub.finishedPct;
+
+  /// Where this session counts as a watch: the services' watched point, or, opened past it
+  /// (watched that far on another device, say), VyseTV's own end.
+  double get goal => startPct < TrackerHub.watchedPct ? TrackerHub.watchedPct : TrackerHub.finishedPct;
+
+  /// Counts as watched on the services: got to [goal], and at least half the way there was
+  /// played rather than jumped over (a jump to the end to see how it finishes isn't a watch).
+  bool get counted {
+    if (!watch || furthest < goal || length <= Duration.zero) return false;
+    final playedPct = played.inMilliseconds / length.inMilliseconds * 100;
+    return playedPct >= (goal - startPct) / 2;
+  }
 }
 
 /// Keeps your lists on other sites up to date with what you watch in VyseTV.
@@ -49,7 +71,21 @@ class TrackerHub {
     for (final id in TrackerId.values) id: TrackerState(configured: _clientId(id).isNotEmpty),
   });
 
-  static const _finishedPct = WatchProgress.finishedAt * 100; // 95: VyseTV's "watched"
+  /// Where a film or an episode played here counts as watched on Simkl and Trakt: their own
+  /// point (both mark a stop at 80% or more watched). VyseTV's own "finished" (95%) left out
+  /// everything closed in the credits: those reached the services only as a pause at 79.9%,
+  /// never as a watch.
+  static const watchedPct = 80.0;
+
+  /// VyseTV's own "finished": where a session that opened past [watchedPct] counts.
+  static const finishedPct = WatchProgress.finishedAt * 100;
+
+  /// Films and episodes counted on the services lately (item key → when, ms), so carrying on
+  /// with one afterwards (counted at 85% tonight, the last minutes watched tomorrow) doesn't
+  /// count it again. Kept on this device for 30 days; a mark as unwatched here clears it.
+  static final _told = <String, int>{};
+  static const _toldKey = 'trackers.counted';
+  static const _toldFor = Duration(days: 30);
   static const _writeAheadDelay = Duration(hours: 3);
   static final _finished = <String>{}; // "anilistId:episode" already queued this session
   static final _sessions = <Object, _Session>{};
@@ -64,6 +100,7 @@ class TrackerHub {
 
   static Future<void> initialize() async {
     await Outbox.load();
+    await _loadTold();
     final next = <TrackerId, TrackerState>{};
     for (final id in TrackerId.values) {
       final t = await TokenStore.read(id);
@@ -146,10 +183,10 @@ class TrackerHub {
   /// Where a player is, as it plays (on play / pause, and every few seconds). [owner] is the
   /// player; a new episode in it ends the last one's session first.
   ///
-  /// Simkl and Trakt hear start (after 2 s of playing, or 60 s when it opened past 80%: a peek
-  /// at the end isn't a watch), pause (after 5 s paused) and stop. A jump of 30 s or more tells
-  /// Trakt the new spot (Simkl works that out itself). Anything shorter than 5 minutes is left
-  /// out (trailers, clips).
+  /// Simkl and Trakt hear start (after 2 s of playing), pause (after 5 s paused) and stop. A
+  /// jump of 30 s or more tells Trakt the new spot (Simkl works that out itself). Anything
+  /// shorter than 5 minutes is left out (trailers, clips), and so is the rest of a watch
+  /// already counted, and a look at the end of something finished: either would count again.
   static void playback(Object owner, MediaRef? ref, {required bool playing, required Duration position, required Duration duration}) {
     final services = _scrobbling;
     if (services.isEmpty) return;
@@ -160,24 +197,32 @@ class TrackerHub {
       playerClosed(owner);
       s = null;
     }
-    s ??= _sessions[owner] = _Session(ref, pct);
+    // opened part-way into something counted lately: the rest of that watch (opened at the
+    // start, it's watched again)
+    s ??= _sessions[owner] = _Session(ref, pct, duration, already: pct >= 10 && _toldLately(ref.itemKey));
     final now = DateTime.now();
     var seeked = false;
     final at = s.lastAt;
     if (at != null && s.lastPlaying && playing) {
       final expected = s.lastPos + now.difference(at);
       seeked = (position - expected).abs() >= const Duration(seconds: 30);
+      final step = position - s.lastPos;
+      if (!seeked && step > Duration.zero) s.played += step;
     }
     s
       ..lastPos = position
       ..lastAt = now
       ..lastPlaying = playing
+      ..length = duration
       ..pct = pct
       ..furthest = max(s.furthest, pct);
-    // crossed the finished point in this session: write it down first, so a crash or a
-    // failed stop still gets it there (sent only if the live stop doesn't go through)
-    if (!s.finishedQueued && s.startPct < _finishedPct && s.furthest >= _finishedPct) {
-      s.finishedQueued = true;
+    final session = s;
+    if (!session.watch) return;
+    // it counts as watched now: write that down first, so a crash or a failed stop still gets
+    // it there (sent only if the live stop doesn't go through)
+    if (!session.finishedQueued && session.counted) {
+      session.finishedQueued = true;
+      _remember(ref.itemKey, now);
       for (final id in services) {
         _queue(
           id,
@@ -189,11 +234,9 @@ class TrackerHub {
       }
       _counts();
     }
-    final session = s;
     if (playing && !session.playingThere) {
       if (session.timer?.isActive ?? false) return; // a start is already on its way
-      final wait = !session.told && session.startPct >= 80 ? const Duration(seconds: 60) : const Duration(seconds: 2);
-      session.timer = Timer(wait, () {
+      session.timer = Timer(const Duration(seconds: 2), () {
         session.playingThere = true;
         session.told = true;
         _scrobble('start', session);
@@ -212,17 +255,19 @@ class TrackerHub {
     }
   }
 
-  /// The player closed, or moved on to another episode.
+  /// The player closed, or moved on to another episode. A watch that counts goes as a stop at
+  /// or past [watchedPct] (whether or not a start went out); one that doesn't, as a stop below
+  /// it (a resume point), when the services heard it start.
   static void playerClosed(Object owner) {
     final s = _sessions.remove(owner);
     if (s == null) return;
     s.timer?.cancel();
-    if (!s.told) return; // the services never heard about it
-    final finished = s.finishedQueued || (s.startPct < _finishedPct && s.furthest >= _finishedPct);
-    if (finished) {
-      s.pct = max(s.pct, _finishedPct);
+    if (!s.watch) return; // nothing went out
+    if (s.finishedQueued || s.counted) {
+      // (from where it got to: a seek back before closing isn't an unwatch)
+      s.pct = max(max(s.pct, s.furthest), watchedPct + .5);
       _scrobble('stop', s, finished: true);
-    } else if (s.playingThere && s.pct >= 1) {
+    } else if (s.told && s.playingThere && s.pct >= 1) {
       _scrobble('stop', s); // unfinished: kept as a resume point
     }
   }
@@ -235,9 +280,9 @@ class TrackerHub {
 
   static Future<void> _scrobbleOne(TrackerId id, String action, _Session s, bool finished) async {
     var pct = s.pct;
-    // Trakt counts anything stopped (or paused) at 80% or more as watched; VyseTV's point is
-    // 95%, so short of finished it hears 79.9 at most
-    if (id == TrackerId.trakt && !finished && pct >= 80) pct = 79.9;
+    // both services mark a stop (Trakt a pause too) at 80% or more watched: anything that
+    // doesn't count yet hears 79.9 at most, so only the stop of a counted watch marks it
+    if (!finished && pct >= watchedPct) pct = watchedPct - .1;
     if (action != 'start' && pct < 1) return; // under 1% Trakt refuses it, and it means nothing
     try {
       if (id == TrackerId.trakt) {
@@ -249,31 +294,92 @@ class TrackerHub {
       if (finished) {
         final w = Outbox.find(id, 'watched', s.ref.itemKey);
         if (w != null) Outbox.remove(w);
-        _set(id, (st) => st.copyWith(lastSync: DateTime.now(), clearNote: true));
         _counts();
       }
+      _set(id, (st) => st.copyWith(lastSync: DateTime.now(), clearNote: true, clearProblem: true));
     } on TrackerAuthException {
       Outbox.holdForAuth(id);
       _set(id, (st) => st.copyWith(reconnect: true));
-    } on TrackerSkipException {
-      // not matched there: a finished one needn't go through history either
-      if (!finished) return;
-      final w = Outbox.find(id, 'watched', s.ref.itemKey);
-      if (w != null) Outbox.remove(w);
-      _set(id, (st) => st.copyWith(unmatched: st.unmatched + 1));
-      _counts();
-    } catch (_) {
-      // live calls aren't retried; a finished one goes through history instead, right away
-      if (!finished) return;
-      final w = Outbox.find(id, 'watched', s.ref.itemKey);
-      if (w != null) {
-        Outbox.now(w);
-        unawaited(_pump());
+    } on TrackerSkipException catch (e) {
+      if (e.unmatched) {
+        // not on that service: a finished one needn't go through history either
+        if (!finished) return;
+        final w = Outbox.find(id, 'watched', s.ref.itemKey);
+        if (w != null) Outbox.remove(w);
+        _set(id, (st) => st.copyWith(unmatched: st.unmatched + 1));
+        _counts();
+        return;
       }
+      _failed(id, '${s.ref.title}: ${e.message}', what: action);
+      if (finished) _viaHistory(id, s);
+    } on TrackerRetryException catch (e) {
+      _failed(id, e.message, what: action);
+      if (finished) _viaHistory(id, s);
+    } catch (e) {
+      _failed(id, "Couldn't reach ${id.label}", what: action, error: e);
+      if (finished) _viaHistory(id, s);
     }
   }
 
+  /// A counted watch whose stop didn't go through: sent to the service's history instead,
+  /// right away (live calls aren't retried; the outbox retries this one until it's there).
+  static void _viaHistory(TrackerId id, _Session s) {
+    final w = Outbox.find(id, 'watched', s.ref.itemKey);
+    if (w != null) {
+      Outbox.now(w);
+    } else {
+      _queue(id, 'watched', s.ref.itemKey, {'ref': s.ref.toJson(), 'at': _minute(DateTime.now()).toIso8601String()});
+    }
+    _counts();
+    unawaited(_pump());
+  }
+
+  /// Something didn't reach [id]: said on its row in Settings (until something does) and in
+  /// the app's log, so a service that turns everything away doesn't look as if it were fine.
+  static void _failed(TrackerId id, String problem, {required String what, Object? error}) {
+    _set(id, (st) => st.copyWith(problem: problem));
+    // (the error's kind only: its text can hold a request's address, with the app's client id)
+    appLogger.w('Trackers: ${id.label} $what failed: $problem${error == null ? '' : ' (${error.runtimeType})'}');
+  }
+
   static DateTime _minute(DateTime t) => DateTime.utc(t.toUtc().year, t.toUtc().month, t.toUtc().day, t.toUtc().hour, t.toUtc().minute);
+
+  static bool _toldLately(String itemKey) {
+    final at = _told[itemKey];
+    return at != null && DateTime.now().millisecondsSinceEpoch - at < _toldFor.inMilliseconds;
+  }
+
+  static void _remember(String itemKey, DateTime at) {
+    _told[itemKey] = at.millisecondsSinceEpoch;
+    unawaited(_keepTold());
+  }
+
+  static void _forget(Iterable<String> itemKeys) {
+    var changed = false;
+    for (final k in itemKeys) {
+      changed = _told.remove(k) != null || changed;
+    }
+    if (changed) unawaited(_keepTold());
+  }
+
+  static Future<void> _loadTold() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final j = json.decode(p.getString(_toldKey) ?? '{}') as Map<String, dynamic>;
+      for (final e in j.entries) {
+        if (e.value is num) _told.putIfAbsent(e.key, () => (e.value as num).toInt());
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> _keepTold() async {
+    final cutoff = DateTime.now().subtract(_toldFor).millisecondsSinceEpoch;
+    _told.removeWhere((_, at) => at < cutoff);
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(_toldKey, json.encode(_told));
+    } catch (_) {}
+  }
 
   // ── what you change here ──
 
@@ -303,6 +409,8 @@ class TrackerHub {
     final at = _minute(DateTime.now()).toIso8601String();
     final kind = watched ? 'watched' : 'unwatched';
     final refs = [for (final e in episodes) ?MediaRef.playing(m, season: e?.season, episode: e?.number)];
+    // marked unwatched: watching it again counts again
+    if (!watched) _forget([for (final r in refs) r.itemKey]);
     var queued = false;
     for (final id in _scrobbling) {
       if (refs.length == 1) {
@@ -347,8 +455,9 @@ class TrackerHub {
   }
 
   static void _listChanged(Media m, bool added) {
-    // (a title from a metadata addon that isn't matched to TMDB: the services wouldn't know it)
-    if (!m.tmdbKnown) return;
+    // (a title from a metadata addon with neither a TMDB nor an IMDb id: the services
+    // wouldn't know it)
+    if (!MediaRef.known(m)) return;
     var queued = false;
     for (final id in _scrobblers) {
       if (!_live(id) || !_listEnabled(id)) continue;
@@ -362,7 +471,7 @@ class TrackerHub {
 
   /// A title removed from History here (call after removing it). Only with that switch on.
   static void historyRemoved(Media m) {
-    if (!m.tmdbKnown) return;
+    if (!MediaRef.known(m)) return;
     var queued = false;
     for (final id in _scrobblers) {
       if (!_live(id) || !_historyEnabled(id)) continue;
@@ -439,7 +548,7 @@ class TrackerHub {
           break; // nothing this build knows how to send
       }
       Outbox.remove(item);
-      _set(id, (s) => s.copyWith(lastSync: DateTime.now(), reconnect: false, clearNote: true));
+      _set(id, (s) => s.copyWith(lastSync: DateTime.now(), reconnect: false, clearNote: true, clearProblem: true));
     } on TrackerAuthException {
       Outbox.holdForAuth(id);
       _set(id, (s) => s.copyWith(reconnect: true, clearNote: true));
@@ -447,13 +556,20 @@ class TrackerHub {
       Outbox.later(item, after: e.after);
       _set(id, (s) => s.copyWith(note: e.message));
     } on TrackerSkipException catch (e) {
+      // can never go through (refused, not there): dropped, and said why unless it just isn't
+      // on that service
       Outbox.remove(item);
-      if (e.unmatched) _set(id, (s) => s.copyWith(unmatched: s.unmatched + 1));
-      if (e is TraktLimitException) _set(id, (s) => s.copyWith(note: e.message));
-    } catch (_) {
+      if (e.unmatched) {
+        _set(id, (s) => s.copyWith(unmatched: s.unmatched + 1));
+      } else {
+        final title = MediaRef.fromJson(item.data['ref'])?.title ?? '';
+        _failed(id, title.isEmpty ? e.message : '$title: ${e.message}', what: item.kind);
+      }
+    } catch (e) {
       // offline, or the connection dropped
       Outbox.later(item);
       _set(id, (s) => s.copyWith(note: 'Offline'));
+      appLogger.w('Trackers: ${id.label} ${item.kind} not sent yet (${e.runtimeType})');
     }
   }
 

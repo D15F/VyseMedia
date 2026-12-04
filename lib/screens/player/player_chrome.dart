@@ -443,6 +443,8 @@ class PlayerDock extends StatelessWidget {
     required this.onSettings,
     this.onEpisodes,
     this.onNext,
+    this.onPrevious,
+    this.onPip,
     this.onFullscreen,
     this.fullscreen = false,
     this.showVolume = true,
@@ -470,6 +472,12 @@ class PlayerDock extends StatelessWidget {
   final VoidCallback onSettings;
   final VoidCallback? onEpisodes;
   final VoidCallback? onNext;
+
+  /// The episode before (P), from a season's first the last of the season before.
+  final VoidCallback? onPrevious;
+
+  /// Picture-in-picture (I), where this device has it.
+  final VoidCallback? onPip;
   final VoidCallback? onFullscreen;
 
   @override
@@ -495,6 +503,7 @@ class PlayerDock extends StatelessWidget {
                   const Spacer(),
                   _Capsule(
                     children: [
+                      if (onPrevious != null && mid) _Tool(icon: Icons.skip_previous_rounded, tooltip: 'Previous episode (P)', onTap: onPrevious!),
                       if (onNext != null) _Tool(icon: Icons.skip_next_rounded, tooltip: 'Next episode (N)', onTap: onNext!),
                       if (onEpisodes != null) _Tool(icon: Icons.video_library_outlined, tooltip: 'Episodes (E)', onTap: onEpisodes!),
                       _Tool(
@@ -509,6 +518,7 @@ class PlayerDock extends StatelessWidget {
                         _Tool(icon: Icons.stream_rounded, tooltip: 'Sources', onTap: onSources),
                       ],
                       _Tool(icon: Icons.tune_rounded, tooltip: 'Settings (S)', onTap: onSettings),
+                      if (onPip != null && mid) _Tool(icon: Icons.picture_in_picture_alt_rounded, tooltip: 'Picture-in-picture (I)', onTap: onPip!),
                       if (onFullscreen != null)
                         _Tool(icon: fullscreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, tooltip: 'Full screen (F)', onTap: onFullscreen!),
                     ],
@@ -551,6 +561,7 @@ class TvDock extends StatelessWidget {
     this.onInfo,
     this.onEpisodes,
     this.onNext,
+    this.onPrevious,
   });
   final bool paused;
   final bool subtitlesOn;
@@ -564,6 +575,7 @@ class TvDock extends StatelessWidget {
   final VoidCallback? onInfo;
   final VoidCallback? onEpisodes;
   final VoidCallback? onNext;
+  final VoidCallback? onPrevious;
 
   @override
   Widget build(BuildContext context) => SizedBox(
@@ -576,6 +588,7 @@ class TvDock extends StatelessWidget {
         children: [
         // (the names are the desktop's, keys and all: they are what a screen reader says)
         _TvKey(icon: paused ? Icons.play_arrow_rounded : Icons.pause_rounded, tooltip: 'Play / pause (Space)', onTap: onPause, first: true),
+        if (onPrevious != null) _TvKey(icon: Icons.skip_previous_rounded, tooltip: 'Previous episode (P)', onTap: onPrevious!),
         if (onNext != null) _TvKey(icon: Icons.skip_next_rounded, tooltip: 'Next episode (N)', onTap: onNext!),
         if (onEpisodes != null) _TvKey(icon: Icons.video_library_outlined, tooltip: 'Episodes (E)', onTap: onEpisodes!),
         _TvKey(
@@ -648,6 +661,7 @@ class PhoneTools extends StatelessWidget {
     required this.onSettings,
     this.onEpisodes,
     this.onNext,
+    this.onPrevious,
     this.shapeLabel,
     this.onShape,
     this.landscape = false,
@@ -659,6 +673,9 @@ class PhoneTools extends StatelessWidget {
   final VoidCallback onSettings;
   final VoidCallback? onEpisodes;
   final VoidCallback? onNext;
+
+  /// The episode before: on its side only (upright, the row has no room for it).
+  final VoidCallback? onPrevious;
 
   /// The picture's shape, when it isn't Fit ("Fill"): the button shows it's in use.
   final String? shapeLabel;
@@ -680,6 +697,7 @@ class PhoneTools extends StatelessWidget {
         _Tool(icon: Icons.graphic_eq_rounded, tooltip: 'Audio', onTap: onAudio),
         _Tool(icon: Icons.tune_rounded, tooltip: 'Settings', onTap: onSettings),
         if (onEpisodes != null) _Tool(icon: Icons.video_library_outlined, tooltip: 'Episodes', onTap: onEpisodes!),
+        if (onPrevious != null && landscape) _Tool(icon: Icons.skip_previous_rounded, tooltip: 'Previous episode', onTap: onPrevious!),
         if (onNext != null) _Tool(icon: Icons.skip_next_rounded, tooltip: 'Next episode', onTap: onNext!),
         if (onShape != null) _Tool(icon: Icons.aspect_ratio_rounded, tooltip: 'Aspect ratio', on: shapeLabel != null, onTap: onShape!),
         if (onRotate != null)

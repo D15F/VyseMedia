@@ -5,14 +5,22 @@
 // A series goes by `pl:<repository key>:<plugin id>:<its page's link>` (the same ids as other
 // plugin titles: plugins/plugin_catalogs.dart), a chapter by the same with `ch:` before its link.
 
+import 'dart:io';
+
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 
 import '../../models/manga/manga.dart';
 import '../../models/manga/manga_chapter.dart';
+import '../downloads/downloads.dart' show Downloads;
 import '../sources/addons.dart';
 import '../sources/plugins/js_plugins.dart';
 import '../sources/plugins/plugin_catalogs.dart';
 import 'manga_library.dart' show MangaArt, mangaService;
+import 'sites/fixed_picture.dart';
+import 'sites/site_comics.dart';
+import 'sites/site_list.dart';
 
 /// One comic plugin you read from, with its repository's addon.
 @immutable
@@ -218,9 +226,32 @@ abstract final class PluginComics {
   }
 }
 
-/// [m]'s chapters: from its plugin, or the built-in source.
-Future<List<MangaChapter>> chaptersOf(Manga m) =>
-    PluginComics.isPlugin(m.id) ? PluginComics.series(m).then((x) => x.chapters) : mangaService.getChapters(m.id);
+/// [m]'s chapters: from its plugin, its site (Sources), or the built-in source.
+Future<List<MangaChapter>> chaptersOf(Manga m) => PluginComics.isPlugin(m.id)
+    ? PluginComics.series(m).then((x) => x.chapters)
+    : MangaSites.isSite(m.id)
+    ? SiteComics.series(m).then((x) => x.chapters)
+    : mangaService.getChapters(m.id);
 
-/// Chapter [c]'s pages: from its plugin, or the built-in source.
-Future<List<String>> pagesOf(MangaChapter c) => PluginComics.isPlugin(c.id) ? PluginComics.pages(c) : mangaService.getChapterImages(c.id);
+/// Chapter [c]'s pages: the downloaded ones when it is in Downloads (file: links, read with or
+/// without the internet), else from its plugin, its site (Sources), or the built-in source.
+Future<List<String>> pagesOf(MangaChapter c) async {
+  final saved = await Downloads.instance.chapterPages(c.id);
+  if (saved != null) return [for (final p in saved) Uri.file(p).toString()];
+  return PluginComics.isPlugin(c.id)
+      ? PluginComics.pages(c)
+      : MangaSites.isSite(c.id)
+      ? SiteComics.pages(c)
+      : mangaService.getChapterImages(c.id);
+}
+
+/// What a manga picture (a cover, a page) is asked for with: its plugin's headers, its site's.
+Map<String, String>? pictureHeaders(String url) => PluginComics.headersFor(url) ?? MangaSites.headersFor(url);
+
+/// A manga page's picture: a downloaded one from its file, else as it is, or put back in order
+/// when its site cuts pages up.
+ImageProvider mangaPicture(String url) {
+  if (url.startsWith('file:')) return FileImage(File.fromUri(Uri.parse(url)));
+  final fix = SitePictures.fixFor(url);
+  return fix != null ? FixedPicture(url, fix, headers: pictureHeaders(url)) : CachedNetworkImageProvider(url, headers: pictureHeaders(url));
+}

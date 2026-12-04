@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -141,6 +142,8 @@ String withoutAds(String text) {
 /// the file's host reads as a space (One Piece's are like that): when the relay can't get a
 /// file, it's fetched from its host directly.
 Future<List<int>> _download(String url, [Map<String, String> headers = const {}]) async {
+  // a file on this device (a download's own subtitle)
+  if (url.startsWith('file:')) return File(Uri.parse(url).toFilePath()).readAsBytes();
   try {
     return await _get(url, headers);
   } catch (_) {

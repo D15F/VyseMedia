@@ -12,6 +12,7 @@ import '../../net.dart';
 import '../../playback/stream_proxy.dart' show qualityLabel;
 import '../../subtitles/subtitles.dart' show SubtitleTrack, streamSubtitle;
 import 'common.dart';
+import 'extra_scrapers.dart';
 import 'febbox.dart';
 import 'film_sources.dart' show FilmSource;
 /// The film and TV scrapers ported from the Vyla SDK (`src/sources/*.js`) that passed VyseTV's
@@ -65,6 +66,19 @@ const portedSources = [
   FilmSource(id: 'hexa', name: 'Hexa', note: 'Films and shows', scraper: hexa), // hexa.js
   FilmSource(id: 'cinesrc', name: 'CineSrc', note: 'Films and shows', scraper: cinesrc), // cinesrc.js
   FilmSource(id: 'mapple', name: 'Mapple', note: 'Films and shows, from 6 servers', scraper: mapple), // mapple.js
+  // (added 2 Dec 2026, from the providers engine behind the Oscar server's downloads:
+  // extra_scrapers.dart; the ones in another language go last)
+  FilmSource(id: 'streamrip', name: 'StreamRip', note: 'Films and shows, as very large files (often 4K remuxes, several languages)', scraper: streamrip),
+  FilmSource(id: 'rivo', name: 'Rivo', note: 'Films and shows, from 4 servers, with subtitles', scraper: rivo),
+  FilmSource(id: 'vidrock', name: 'VidRock', note: 'Films and shows', scraper: vidrock),
+  FilmSource(id: 'movenerds', name: 'MoveNerds', note: 'Films and shows', scraper: movenerds),
+  FilmSource(id: 'iqsmart', name: 'IQSmart', note: 'Films and shows, with subtitles', scraper: iqsmart),
+  FilmSource(id: 'fireflix', name: 'Fireflix', note: 'Films and shows', scraper: fireflix),
+  FilmSource(id: 'netmirror', name: 'NetMirror', note: 'Films and shows, as video files up to 1080p', scraper: netmirror),
+  FilmSource(id: 'shegu', name: 'Shegu', note: 'Films and shows, as video files up to 1080p', scraper: shegu),
+  FilmSource(id: 'moflix', name: 'MoFlix', note: 'Films and shows, German audio', scraper: moflix),
+  FilmSource(id: 'filmpalast', name: 'FilmPalast', note: 'Films and shows, German audio', scraper: filmpalast),
+  FilmSource(id: 'insertunit', name: 'InsertUnit', note: 'Films and shows, Russian audio', scraper: insertunit),
   // (not from the SDK: it plays from your own FebBox account, and is only asked once its token
   // is on this device; Settings then switches it on and puts it first)
   FilmSource(id: 'febbox', name: 'FebBox', note: 'Films and shows from your own FebBox account, up to 4K', scraper: febbox, ready: febboxReady), // febbox.js

@@ -17,6 +17,8 @@ class RemoteTitle {
     this.progress,
     this.runtime,
     this.episodes = const {},
+    this.watched = const {},
+    this.status,
   });
 
   final MediaKind kind;
@@ -43,6 +45,17 @@ class RemoteTitle {
 
   /// Episodes watched, keyed the way History keeps them ("S1E2").
   final Set<String> episodes;
+
+  /// Everything of it watched there and when: each episode ("S1E2"; anime "S0E5") or the film
+  /// ("film"), as History's watched marks key them. Simkl sends this for the whole library;
+  /// empty where a service only says what was watched last.
+  final Map<String, DateTime> watched;
+
+  /// Simkl: the list it's on there (watching, plantowatch, hold, completed, dropped).
+  final String? status;
+
+  /// When something of it was last watched there ([at] when nothing is listed in [watched]).
+  DateTime get lastWatched => watched.isEmpty ? at : watched.values.reduce((a, b) => a.isAfter(b) ? a : b);
 
   /// VyseTV's key for it (`movie/1`, `tv/2`, `anime/3`), once its id is known.
   String? get key => switch (kind) {

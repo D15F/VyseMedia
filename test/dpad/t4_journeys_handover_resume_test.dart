@@ -72,7 +72,7 @@ void main() {
     testWidgets('Settings > Playback on Media3: a switch, on until turned off, worked with a remote; not there on mpv', (t) async {
       PlayerEngine.debugOffered = true;
       AppSettings.playerEngine.set(''); // (not chosen: Media3)
-      await openSettings(t, 'Playback');
+      await openSettings(t, 'Playback', part: 'Player');
       await Bed.settle(t, rounds: 2);
       expect(find.text(_handOver), findsOneWidget);
       expect(PlayerEngine.handOver, isTrue, reason: 'on unless turned off, as before');

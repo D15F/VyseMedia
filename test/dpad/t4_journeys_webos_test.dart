@@ -129,7 +129,7 @@ void main() {
   testWidgets('Settings > Playback: Streaming mode is reached with the remote and switches', (t) async {
     final before = AppSettings.streamingMode.value;
     addTearDown(() => AppSettings.streamingMode.value = before);
-    await openSettings(t, 'Playback');
+    await openSettings(t, 'Playback', part: 'Player');
     await Bed.settle(t);
     final row = find.ancestor(of: find.text('Streaming mode'), matching: find.byType(Row)).first;
     bool onIt() {

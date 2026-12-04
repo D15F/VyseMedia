@@ -10,6 +10,7 @@ import '../../core/platform/tizen_tv.dart';
 import '../../core/nav_sections.dart';
 import '../../mpv/mpv.dart' show Upscaler;
 import '../app_settings.dart';
+import '../catalog/unreleased.dart' show UnreleasedMode;
 import '../catalog/tmdb_key.dart' show TmdbKey;
 import '../net.dart' show EncryptedDns;
 import '../../core/lean.dart';
@@ -1031,8 +1032,16 @@ List<PhoneSection> phoneSections({required List<SubtitleFontChoice> fonts}) {
         'With streaming mode off: the Next episode button plays the best match from your addons. Nothing starts by itself',
       ),
       _Toggle(AppSettings.p2pStreaming, 'P2P streaming', 'Play torrent sources. You connect directly to other people, who can see your IP address'),
+      _Choice<String>(AppSettings.preferredQuality, 'Preferred quality',
+          const [('auto', 'Automatic'), ('best', 'Best there is'), ('2160', '4K'), ('1080', '1080p'), ('720', '720p'), ('480', '480p')],
+          kind: 'select', sub: 'The quality a video starts in when its source has several. Automatic: where each source plays best'),
+      _Choice<String>(AppSettings.audioLanguage, 'Audio language', [('', "The video's own"), for (final l in subtitleLanguages) (l, l)],
+          kind: 'select', sub: 'The sound a video starts in when it has several'),
       _Toggle(AppSettings.autoNext, 'Auto next episode', 'Play the next episode when one ends'),
+      _Choice<int>(AppSettings.autoNextSeconds, 'Next episode countdown', [for (final s in const [5, 10, 15, 30, 60]) (s, '${s}s')],
+          sub: 'How long the Next episode card counts down before it plays'),
       _Toggle(AppSettings.autoSubtitles, 'Auto-enable subtitles', 'Turn on captions in your language when a video starts'),
+      _Toggle(AppSettings.gamepad, 'Game controllers', 'Navigate and control the player with an Xbox, PlayStation or other controller'),
       _Choice<int>(AppSettings.seekSeconds, 'Seek amount', [for (final s in const [5, 10, 15, 30]) (s, '${s}s')], sub: 'Per skip, with left and right in the player'),
       _Group('Skip buttons the player offers'),
       for (final (k, name) in const [(SegmentKind.intro, 'Intro'), (SegmentKind.recap, 'Recap'), (SegmentKind.preview, 'Preview'), (SegmentKind.credits, 'Credits')])
@@ -1120,6 +1129,11 @@ List<PhoneSection> phoneSections({required List<SubtitleFontChoice> fonts}) {
       _Toggle(AppSettings.homeCategories, 'Genre and collection cards', "Explore genres, and each addon's More from cards"),
       _Choice<bool>(AppSettings.homeLogos, 'On backdrop cards', const [(true, 'Logo'), (false, 'Name')], sub: "The title's logo art, or its name in plain letters"),
       _Toggle(AppSettings.homeNames, 'Names under posters', 'The title and its year under each poster'),
+      _Choice<String>(AppSettings.unreleased, 'Unreleased titles', [for (final m in UnreleasedMode.values) (m.name, m.label)],
+          sub: 'Where films and shows not out yet show. Coming soon always lists them'),
+      _Group('Title pages and the player'),
+      _Toggle(AppSettings.franchise, 'Complete franchise', "A film's page lists every film of its series, in release order"),
+      _Toggle(AppSettings.contentWarning, 'Content warning', "The rating and what's in a film or episode, top left for a few seconds as it starts"),
       _Group('Interface'),
       _Lean(),
       _Toggle(

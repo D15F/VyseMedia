@@ -204,6 +204,9 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
+  // Game controllers: read once the app turns them on (Settings can turn them off)
+  gamepads_ = std::make_unique<Gamepads>(flutter_controller_->engine()->messenger(), GetHandle());
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -231,6 +234,7 @@ void FlutterWindow::SetBadge(const std::vector<uint8_t>* rgba, int width, int he
 }
 
 void FlutterWindow::OnDestroy() {
+  gamepads_ = nullptr;
   taskbar_channel_ = nullptr;
   fonts_channel_ = nullptr;
   if (badge_icon_) {
@@ -248,6 +252,12 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // the game controllers' timer: theirs alone, before anything else sees it
+  if (message == WM_TIMER && wparam == Gamepads::kTimerId) {
+    if (gamepads_) gamepads_->Poll();
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

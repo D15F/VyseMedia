@@ -17,7 +17,16 @@ import 'trakt_tracker.dart';
 
 /// What an import would bring in, worked out before anything changes.
 class ImportPlan {
-  ImportPlan(this.id, {required this.list, required this.history, required this.resume, required this.baseline, required this.found, this.cursor});
+  ImportPlan(
+    this.id, {
+    required this.list,
+    required this.history,
+    required this.resume,
+    required this.baseline,
+    required this.found,
+    this.watched = const [],
+    this.cursor,
+  });
 
   final TrackerId id;
 
@@ -30,6 +39,10 @@ class ImportPlan {
   /// Paused part-way there more recently than here, newest first.
   final List<RemoteTitle> resume;
 
+  /// Titles whose every watch the service lists (Simkl): the ones with a film or an episode
+  /// watched there that isn't ticked here yet, newest first.
+  final List<RemoteTitle> watched;
+
   /// The watchlist as it stands, to follow from now on.
   final Set<String> baseline;
 
@@ -38,19 +51,32 @@ class ImportPlan {
 
   final String? cursor;
 
-  bool get isEmpty => list.isEmpty && history.isEmpty && resume.isEmpty;
+  bool get isEmpty => list.isEmpty && history.isEmpty && resume.isEmpty && watched.isEmpty;
 }
 
 /// Brings what's on Trakt, Simkl and AniList into VyseTV: the watchlist into My
 /// List, the newest watches into History, resume points into Continue watching. After that,
 /// titles added to the watchlist there (or taken off it) follow into My List at app start.
 ///
-/// Only the newest [historyCap] watches and [resumeCap] resume points come in, and one only
-/// replaces what's here when it's newer, so History stays light and Continue watching stays
-/// yours. Nothing is sent back: an import doesn't change anything on the service.
+/// From Trakt and AniList only the newest [historyCap] watches and [resumeCap] resume points
+/// come in, and one only replaces what's here when it's newer, so History stays light and
+/// Continue watching stays yours. Simkl lists the whole library with every episode watched, so
+/// from there it all comes in (the newest [libraryCap] titles): everything on plan to watch,
+/// watching or on hold into My List, and every film and episode watched ticked here, as
+/// watches from elsewhere are ([WatchProgress.applyWatched]: nothing marked unwatched here
+/// since comes back). Nothing is sent back: an import doesn't change anything on the service.
 class LibraryImport {
   static const historyCap = 100;
   static const resumeCap = 20;
+
+  /// Titles from a whole library (Simkl) at most, newest first: History keeps 500 titles in
+  /// all, and this leaves room for what's watched here.
+  static const libraryCap = 400;
+
+  /// Watched films and episodes kept per title from a library, the newest (a very long anime
+  /// would otherwise weigh History down).
+  static const _itemsCap = 1000;
+
   static const _followEvery = Duration(hours: 6);
 
   static Future<RemoteLibrary> _pull(TrackerId id, {bool watchlistOnly = false}) => switch (id) {
@@ -63,16 +89,29 @@ class LibraryImport {
   static Future<ImportPlan> plan(TrackerId id) async {
     final lib = await _pull(id);
     final everything = [...lib.watchlist, ...lib.history, ...lib.resume, ...lib.listed];
-    await _resolveIds(everything);
+    await _resolveIds(everything, lookups: _importLookups);
     final saved = MyList.saved.value, seen = <String>{};
     final list = [
       for (final t in lib.watchlist)
         if (t.key case final k? when !saved.contains(k) && seen.add(k)) t,
     ]..sort((a, b) => b.at.compareTo(a.at));
 
+    // watch by watch (Simkl): whatever would tick something here, newest first
+    final entries = {for (final e in WatchProgress.entries.value) e.media.key: e};
+    final whole = <String, RemoteTitle>{};
+    for (final t in lib.history) {
+      final k = t.key;
+      if (k == null || t.watched.isEmpty) continue;
+      final had = whole[k];
+      // (one title twice: an anime Simkl knows by two ids, say) both lists of watches
+      whole[k] = had == null ? t : _together(had, t);
+    }
+    final watched = whole.values.where((t) => adds(entries[t.key], t.watched)).toList()
+      ..sort((a, b) => b.lastWatched.compareTo(a.lastWatched));
+
     // the newest news per title: a later pause beats an earlier watch, and the other way round
     final latest = <String, RemoteTitle>{};
-    for (final t in [...lib.history, ...lib.resume]) {
+    for (final t in [...lib.history.where((t) => t.watched.isEmpty), ...lib.resume]) {
       final k = t.key;
       if (k == null || (t.progress != null && (t.progress! < 1 || t.progress! >= 95))) continue;
       final old = latest[k];
@@ -86,16 +125,68 @@ class LibraryImport {
       list: list,
       history: fresh.where((t) => t.progress == null).take(historyCap).toList(),
       resume: fresh.where((t) => t.progress != null).take(resumeCap).toList(),
+      watched: watched.take(libraryCap).toList(),
       baseline: {for (final t in lib.watchlist) ?t.key},
       found: {for (final t in everything) ?t.key}.length,
       cursor: lib.cursor,
     );
   }
 
+  /// Whether [items] (watches from elsewhere, by "S1E2" or "film") would tick anything in
+  /// [e] (this device's entry for the title; null: none yet) that isn't ticked: not one
+  /// already watched here, and not one marked unwatched here since, as
+  /// [WatchProgress.applyWatched] takes them.
+  static bool adds(WatchEntry? e, Map<String, DateTime> items) {
+    if (e == null) return items.isNotEmpty;
+    for (final MapEntry(key: k, value: at) in items.entries) {
+      final mark = e.marks[k];
+      if (mark != null && mark < 0 && -mark >= at.millisecondsSinceEpoch) continue;
+      if (k == WatchProgress.film) {
+        if (!e.finished && !(e.inContinue && !at.isAfter(e.updated))) return true;
+      } else if (!e.seen(k)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// One title's watches from two rows of it.
+  static RemoteTitle _together(RemoteTitle a, RemoteTitle b) {
+    final first = a.lastWatched.isAfter(b.lastWatched) ? a : b;
+    final items = {...a.watched};
+    b.watched.forEach((k, at) {
+      if (items[k] == null || at.isAfter(items[k]!)) items[k] = at;
+    });
+    return RemoteTitle(
+      kind: first.kind,
+      at: first.at,
+      tmdb: first.tmdb,
+      imdb: first.imdb,
+      tvdb: first.tvdb,
+      anilist: first.anilist,
+      mal: first.mal,
+      title: first.title,
+      year: first.year,
+      season: first.season,
+      episode: first.episode,
+      runtime: first.runtime,
+      episodes: {...a.episodes, ...b.episodes},
+      watched: items,
+      status: first.status,
+    );
+  }
+
+  /// The newest [n] of [items].
+  static Map<String, DateTime> _newest(Map<String, DateTime> items, int n) {
+    if (items.length <= n) return items;
+    final sorted = items.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    return Map.fromEntries(sorted.take(n));
+  }
+
   /// Brings in what [p] found: with [list], into My List (and follows the watchlist from now
   /// on); with [watched], into History and Continue watching. Returns how many came in.
   static Future<int> apply(ImportPlan p, {required bool list, required bool watched}) async {
-    final media = await _media([if (list) ...p.list, if (watched) ...p.history, if (watched) ...p.resume]);
+    final media = await _media([if (list) ...p.list, if (watched) ...p.history, if (watched) ...p.resume, if (watched) ...p.watched]);
     var n = 0;
     if (list) {
       final add = [
@@ -107,6 +198,11 @@ class LibraryImport {
       await _follow(p.id, p.baseline, cursor: p.cursor);
     }
     if (watched) {
+      // watch by watch first (Simkl): the ticks; a resume point newer than them moves on below
+      n += WatchProgress.applyWatched([
+        for (final t in p.watched)
+          if (media[t.key] case final m?) (media: m.media, items: _newest(t.watched, _itemsCap), runtime: t.runtime ?? m.runtime),
+      ]);
       final entries = <WatchEntry>[];
       for (final t in p.history) {
         final m = media[t.key];
@@ -196,7 +292,7 @@ class LibraryImport {
         for (final t in c.planned)
           if (t.key case final k? when !before.contains(k)) t,
       ];
-      // Simkl only says what changed, and a title that moved on to Watching stays in My List
+      // Simkl only says what changed, and a title that moved on to another list stays in My List
       after = {
         ...before.difference({for (final t in c.moved) ?t.key}),
         for (final t in c.planned) ?t.key,
@@ -237,10 +333,20 @@ class LibraryImport {
   /// [_media], for the same.
   static Future<Map<String, ({Media media, int? runtime})>> mediaFor(List<RemoteTitle> titles) => _media(titles);
 
+  /// TMDB lookups at most in one import, newest titles first. Simkl often has no TMDB id for a
+  /// show or a film, only IMDb's or TheTVDB's: the 60 allowed before left most of a big Simkl
+  /// library out.
+  static const _importLookups = 800;
+
+  /// The same, for a look at what changed (WatchedSync, following a watchlist).
+  static const _changeLookups = 60;
+
   /// Fills in the ids VyseTV goes by: AniList ids for anime Simkl only knows by their
-  /// MyAnimeList id, TMDB ids for titles that came with only an IMDb or TheTVDB one. False when
-  /// a lookup failed.
-  static Future<bool> _resolveIds(List<RemoteTitle> titles) async {
+  /// MyAnimeList id, TMDB ids for titles that came with only an IMDb or TheTVDB one (asked of
+  /// TMDB by the IMDb id, then by TheTVDB's; at most [lookups] questions, six at a time, newest
+  /// titles first; each answer kept on this device for next time). False when a lookup failed
+  /// or some were left for lack of [lookups].
+  static Future<bool> _resolveIds(List<RemoteTitle> titles, {int lookups = _changeLookups}) async {
     var complete = true;
     final mal = [
       for (final t in titles)
@@ -252,26 +358,74 @@ class LibraryImport {
         if (t.anilist == null && t.mal != null) t.anilist = map[t.mal];
       }
     }
-    final found = <String, int?>{};
-    for (final t in titles) {
-      if (t.kind == MediaKind.anime || t.tmdb != null) continue;
-      final (id, source) = t.imdb != null ? (t.imdb!, 'imdb_id') : (t.tvdb != null ? ('${t.tvdb}', 'tvdb_id') : ('', ''));
-      if (id.isEmpty) continue;
-      final at = '$source/$id/${t.kind.name}';
-      if (!found.containsKey(at)) {
-        if (found.length >= 60) continue; // a few is normal; hundreds would take too long
-        try {
-          final j = await Tmdb.get('/find/$id', {'external_source': source});
-          final hits = j[t.kind == MediaKind.movie ? 'movie_results' : 'tv_results'];
-          found[at] = hits is List && hits.isNotEmpty && hits.first is Map ? asInt((hits.first as Map)['id']) : null;
-        } catch (_) {
-          found[at] = null;
-          complete = false;
-        }
+    final known = await _knownIds();
+    final waiting = <String, List<RemoteTitle>>{};
+    final todo = [
+      for (final t in titles)
+        if (t.kind != MediaKind.anime && t.tmdb == null && (t.imdb != null || t.tvdb != null)) t,
+    ]..sort((a, b) => b.lastWatched.compareTo(a.lastWatched));
+    for (final t in todo) {
+      final k = t.imdb != null ? 'imdb_id/${t.imdb}/${t.kind.name}' : 'tvdb_id/${t.tvdb}/${t.kind.name}';
+      if (known[k] case final id?) {
+        t.tmdb = id;
+      } else {
+        (waiting[k] ??= []).add(t);
       }
-      t.tmdb = found[at];
     }
+    if (waiting.length > lookups) complete = false;
+    var learned = false;
+    await _each(waiting.keys.take(lookups).toList(), lanes: 6, (k) async {
+      final group = waiting[k]!, t = group.first;
+      int? id;
+      try {
+        if (t.imdb != null) id = await _find(t.imdb!, 'imdb_id', t.kind);
+        if (id == null && t.tvdb != null) id = await _find('${t.tvdb}', 'tvdb_id', t.kind);
+      } catch (_) {
+        complete = false;
+        return;
+      }
+      if (id == null) return;
+      known[k] = id;
+      learned = true;
+      for (final x in group) {
+        x.tmdb = id;
+      }
+    });
+    if (learned) await _keepIds(known);
     return complete;
+  }
+
+  /// TMDB's id for a title by another site's [id] ([source]: imdb_id or tvdb_id).
+  static Future<int?> _find(String id, String source, MediaKind kind) async {
+    final j = await Tmdb.get('/find/$id', {'external_source': source});
+    final hits = j[kind == MediaKind.movie ? 'movie_results' : 'tv_results'];
+    return hits is List && hits.isNotEmpty && hits.first is Map ? asInt((hits.first as Map)['id']) : null;
+  }
+
+  // ── TMDB ids found before, kept on this device ──
+
+  static const _idsKey = 'trackers.tmdbIds';
+  static const _idsKept = 6000;
+  static Map<String, int>? _ids;
+
+  static Future<Map<String, int>> _knownIds() async {
+    if (_ids case final ids?) return ids;
+    final p = await SharedPreferences.getInstance();
+    try {
+      final j = json.decode(p.getString(_idsKey) ?? '{}') as Map<String, dynamic>;
+      return _ids = {for (final e in j.entries) if (e.value is num) e.key: (e.value as num).toInt()};
+    } catch (_) {
+      return _ids = {};
+    }
+  }
+
+  static Future<void> _keepIds(Map<String, int> ids) async {
+    // the oldest answers go first once there are a great many
+    while (ids.length > _idsKept) {
+      ids.remove(ids.keys.first);
+    }
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_idsKey, json.encode(ids));
   }
 
   /// Each title as VyseTV shows it (poster, overview…), with its length in minutes if known.
@@ -290,7 +444,7 @@ class LibraryImport {
       for (final t in titles)
         if (t.kind != MediaKind.anime) ?t.key,
     }.toList();
-    await _each(keys, (k) async {
+    await _each(keys, lanes: 6, (k) async {
       try {
         final tv = k.startsWith('tv/');
         final j = await Tmdb.get('/$k');
@@ -313,8 +467,8 @@ class LibraryImport {
     }
   }
 
-  /// Runs [run] over [items], four at a time.
-  static Future<void> _each<T>(List<T> items, Future<void> Function(T) run) async {
+  /// Runs [run] over [items], [lanes] at a time.
+  static Future<void> _each<T>(List<T> items, Future<void> Function(T) run, {int lanes = 4}) async {
     var next = 0;
     Future<void> lane() async {
       while (next < items.length) {
@@ -322,6 +476,6 @@ class LibraryImport {
       }
     }
 
-    await Future.wait([for (var i = 0; i < 4; i++) lane()]);
+    await Future.wait([for (var i = 0; i < lanes; i++) lane()]);
   }
 }

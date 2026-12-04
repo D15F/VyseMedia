@@ -18,6 +18,7 @@ import '../../widgets/media_rows.dart';
 import '../../widgets/music_widgets.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
+import 'music_detail_pages.dart' show playOrShowCurrent, playSongs, playTracks;
 import 'music_pages.dart';
 import 'music_shell.dart' show MusicShellScope;
 import 'music_ui.dart';
@@ -323,25 +324,25 @@ class _MadeForYouState extends State<_MadeForYou> with SingleTickerProviderState
     return out;
   }
 
-  Future<void> _surprise() async {
-    final likes = MusicLibrary.likes;
-    final p = MusicPlayer.instance;
-    if (likes.length >= 5) {
-      await p.playQueue([for (final l in likes) l.track], shuffled: true);
-      return;
-    }
-    final last = MusicLibrary.history.value.firstOrNull?.track;
-    if (last != null) {
-      await p.startRadio(last);
-      return;
-    }
-    final picks = widget.home?.shelves.expand((s) => s.items).where((i) => i.playable).toList() ?? const [];
-    if (picks.isNotEmpty) {
-      await p.playQueue(ytTracks(picks), shuffled: true);
-    } else if (mounted) {
-      showToast(context, const Text('Nothing to pick from yet'), icon: Icons.info_outline_rounded);
-    }
-  }
+  Future<void> _surprise() => playSongs(() async {
+        final likes = MusicLibrary.likes;
+        final p = MusicPlayer.instance;
+        if (likes.length >= 5) {
+          await p.playQueue([for (final l in likes) l.track], shuffled: true);
+          return;
+        }
+        final last = MusicLibrary.history.value.firstOrNull?.track;
+        if (last != null) {
+          await p.startRadio(last);
+          return;
+        }
+        final picks = widget.home?.shelves.expand((s) => s.items).where((i) => i.playable).toList() ?? const [];
+        if (picks.isNotEmpty) {
+          await p.playQueue(ytTracks(picks), shuffled: true);
+        } else if (mounted) {
+          showToast(context, const Text('Nothing to pick from yet'), icon: Icons.info_outline_rounded);
+        }
+      });
 
   void _go(double to) {
     final target = to.roundToDouble().clamp(0.0, (_count - 1).toDouble());
@@ -645,7 +646,7 @@ class _RecentTile extends StatelessWidget {
         return GestureDetector(
           onSecondaryTapUp: (d) => showTrackMenu(context, track, d.globalPosition),
           child: Pressable(
-            onTap: () => current ? p.toggle() : p.playQueue(queue, start: index),
+            onTap: () => current ? playOrShowCurrent() : playTracks(queue, start: index),
             // holding OK (or the Menu key) opens the menu a right click opens, over the tile
             onLongPress: () {
               final box = context.findRenderObject() as RenderBox;

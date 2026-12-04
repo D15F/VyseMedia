@@ -659,10 +659,10 @@ abstract final class Bed {
   /// [media] (one with progress a test has saved for it, say). The video
   /// engine is a stand-in that answers "started" and plays nothing, so the page stays as it
   /// is while sources are looked for: every control and menu is there.
-  static Future<void> openPlayer(WidgetTester t, {bool series = false, Media? media}) async {
+  static Future<void> openPlayer(WidgetTester t, {bool series = false, Media? media, PlayerEpisode? episode}) async {
     await pumpShell(t);
     unawaited(rootNavigatorKey.currentState!.push(MaterialPageRoute<void>(
-      builder: (_) => PlayerPage(media: media ?? freshTitle(series: series), episode: series ? const PlayerEpisode(season: 1, number: 1) : null),
+      builder: (_) => PlayerPage(media: media ?? freshTitle(series: series), episode: series ? (episode ?? const PlayerEpisode(season: 1, number: 1)) : null),
     )));
     await settle(t, rounds: 6);
     expect(find.byType(PlayerPage), findsOneWidget);

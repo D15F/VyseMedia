@@ -60,10 +60,23 @@ Map<String, dynamic> _person(int n) => {
   'known_for': [fakeTitle(n, tv: false), fakeTitle(n + 1, tv: true)],
 };
 
+/// A film series of four (`/collection/700`): films 1300 to 1303, none of them in Home's rows or
+/// the catalogue, so only a test that opens one sees a Franchise tab. Listed out of order, as
+/// TMDB's collections often are; in release order they are 1300, 1301, 1302, 1303.
+const franchiseCollection = 700;
+const franchiseFilms = [1302, 1300, 1303, 1301];
+
+Map<String, dynamic> _collection(int id) => {
+  'id': id,
+  'name': id == franchiseCollection ? 'Far Country Collection' : 'Collection $id',
+  'parts': [if (id == franchiseCollection) for (final f in franchiseFilms) fakeTitle(f % 1000, tv: false)],
+};
+
 Map<String, dynamic> _details(int id, {required bool tv}) {
   final n = id % 1000;
   return {
     ...fakeTitle(n, tv: tv),
+    if (!tv && franchiseFilms.contains(id)) 'belongs_to_collection': {'id': franchiseCollection, 'name': 'Far Country Collection'},
     'tagline': 'Some things are worth the wait.',
     'status': tv ? 'Returning Series' : 'Released',
     'runtime': 112,
@@ -208,6 +221,8 @@ FakeReply? fakeTmdb(String method, Uri uri) {
         for (var i = 0; i < 5; i++) {'id': 70 + i, 'name': '${_names[i]} Pictures', 'logo_path': i.isEven ? '/c${70 + i}.png' : null, 'origin_country': 'US'},
       ],
     };
+  } else if (s.length == 2 && s[0] == 'collection') {
+    data = _collection(int.parse(s[1]));
   } else if (s.length == 2 && s[0] == 'network') {
     data = {'id': int.parse(s[1]), 'name': 'HBO', 'logo_path': '/n${s[1]}.png', 'origin_country': 'US'};
   } else if (s.length == 2 && s[0] == 'person') {

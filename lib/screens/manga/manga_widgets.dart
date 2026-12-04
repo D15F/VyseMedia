@@ -4,6 +4,7 @@ import '../../core/layout.dart';
 
 import '../../core/theme.dart';
 import '../../data/manga/manga_library.dart';
+import '../../data/manga/sites/site_list.dart' show MangaSites;
 import '../../models/manga/manga.dart';
 import '../../widgets/common.dart';
 import '../../widgets/media_rows.dart';
@@ -25,6 +26,7 @@ class MangaCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final meta = caption ?? [manga.type, manga.year].nonNulls.where((s) => s.isNotEmpty).join(' · ');
+    MangaSites.noteSeries(manga); // (its cover may want its site's Referer)
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Expanded(
         child: OutlineCard(

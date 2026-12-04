@@ -4,12 +4,12 @@ import '../../core/accent.dart';
 import '../../core/layout.dart';
 import '../../core/theme.dart';
 import '../../data/music/music_library.dart';
-import '../../data/music/music_player.dart';
 import '../../data/music/yt_music.dart';
 import '../../models/music/music_track.dart';
 import '../../widgets/common.dart';
 import '../../widgets/music_widgets.dart';
 import '../../widgets/section_chrome.dart';
+import 'music_detail_pages.dart' show playTracks;
 import 'music_pages.dart';
 import 'music_ui.dart';
 
@@ -78,7 +78,7 @@ class _PlaylistImportViewState extends State<PlaylistImportView> {
   }
 
   void _play({bool shuffled = false}) {
-    if (_tracks.isNotEmpty) MusicPlayer.instance.playQueue(_tracks, shuffled: shuffled);
+    if (_tracks.isNotEmpty) playTracks(_tracks, shuffled: shuffled);
   }
 
   Future<void> _save(YtPlaylist p, List<MyPlaylist> mine) async {

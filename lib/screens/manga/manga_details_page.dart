@@ -9,7 +9,11 @@ import '../../core/nav.dart';
 import '../../core/theme.dart';
 import '../../core/lean.dart';
 import '../../data/manga/manga_library.dart';
+import '../../core/nav_sections.dart' show NavLayout;
+import '../../data/downloads/downloads.dart' show DownloadKind, DownloadState, Downloads;
 import '../../data/manga/plugin_comics.dart';
+import '../../data/manga/sites/site_comics.dart';
+import '../../data/manga/sites/site_list.dart' show MangaSites;
 import '../../models/manga/manga.dart';
 import '../../models/manga/manga_chapter.dart';
 import '../../widgets/common.dart';
@@ -18,6 +22,7 @@ import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
 import 'manga_page.dart';
+import 'manga_download_page.dart';
 import 'manga_reader_page.dart';
 
 /// A series, built like the movie Details page: the cover blown up and blurred as a full-screen
@@ -38,7 +43,7 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
   bool _newestFirst = true;
   bool _synopsisOpen = false;
 
-  /// The series: as it was opened, then (a plugin's) with its details once they come.
+  /// The series: as it was opened, then (a plugin's, a site's) with its details once they come.
   late Manga _m = widget.manga;
   Manga get m => _m;
 
@@ -46,8 +51,14 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
   void initState() {
     super.initState();
     MangaHistory.revision.addListener(_refreshProgress);
+    Downloads.instance.addListener(_onDownloads);
+    Downloads.instance.initialize().then((_) => _onDownloads());
     if (PluginComics.isPlugin(widget.manga.id)) {
       PluginComics.series(widget.manga).then((x) {
+        if (mounted) setState(() => _m = x.manga);
+      }, onError: (Object _) {});
+    } else if (MangaSites.isSite(widget.manga.id)) {
+      SiteComics.series(widget.manga).then((x) {
         if (mounted) setState(() => _m = x.manga);
       }, onError: (Object _) {});
     }
@@ -56,6 +67,7 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
   @override
   void dispose() {
     MangaHistory.revision.removeListener(_refreshProgress);
+    Downloads.instance.removeListener(_onDownloads);
     _scroll.dispose();
     super.dispose();
   }
@@ -63,6 +75,15 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
   void _refreshProgress() => setState(() {
         _progress = MangaHistory.forManga(m);
       });
+
+  // (the chapters' Downloaded marks: drawn again when a chapter finishes, not at each tick)
+  int _saved = -1;
+  void _onDownloads() {
+    final n = Downloads.instance.items.where((d) => d.kind == DownloadKind.manga && d.state == DownloadState.done).length;
+    if (n == _saved || !mounted) return;
+    _saved = n;
+    setState(() {});
+  }
 
   void _back() => Navigator.of(context).maybePop();
 
@@ -221,6 +242,13 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
                   );
                 },
               ),
+              // (all of it or the chapters you pick, into Downloads; not on a TV, which has none)
+              if (NavLayout.downloadsHere && order.isNotEmpty)
+                PillButton(
+                  icon: Icons.download_rounded,
+                  label: 'Download',
+                  onTap: () => Navigator.of(context).push(ShellRoute(child: MangaDownloadPage(manga: m, chapters: order))),
+                ),
             ]);
           },
         ),
@@ -284,6 +312,7 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
                         chapter: order[index],
                         current: index == current,
                         read: current != null && index < current,
+                        saved: Downloads.instance.savedChapter(order[index].id) != null,
                         onTap: () => index == current ? _read(order, index, page: prog.data!.page) : _read(order, index),
                       );
                     },
@@ -349,10 +378,13 @@ class _Backdrop extends StatelessWidget {
 /// One chapter: a flat tile with the white hover outline. Read chapters dim; the one you're on
 /// carries an amber edge.
 class _ChapterTile extends StatelessWidget {
-  const _ChapterTile({required this.chapter, required this.current, required this.read, required this.onTap});
+  const _ChapterTile({required this.chapter, required this.current, required this.read, required this.onTap, this.saved = false});
   final MangaChapter chapter;
   final bool current;
   final bool read;
+
+  /// It is in Downloads: it reads from this device.
+  final bool saved;
   final VoidCallback onTap;
 
   @override
@@ -385,6 +417,8 @@ class _ChapterTile extends StatelessWidget {
                 ],
               ]),
             ),
+            if (saved)
+              Padding(padding: EdgeInsets.only(right: read ? 4 : 12), child: Icon(Icons.download_done_rounded, size: 16, color: VyseColors.accent)),
             if (read)
               Padding(padding: EdgeInsets.only(right: 12), child: Icon(Icons.check_rounded, size: 16, color: VyseColors.textFaint)),
           ]),

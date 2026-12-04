@@ -387,7 +387,7 @@ Widget _dimmer(bool hovered) => _dimInPicture
 // ───────────────────────── Cards ─────────────────────────
 
 class PosterCard extends StatelessWidget {
-  const PosterCard({super.key, required this.media, required this.heroTag, this.named = false, this.rank});
+  const PosterCard({super.key, required this.media, required this.heroTag, this.named = false, this.rank, this.badge, this.detail});
   final Media media;
 
   /// Unique per row, so the poster can fly into the details page.
@@ -400,27 +400,37 @@ class PosterCard extends StatelessWidget {
   /// Its place in a top 10, on a tag in the corner.
   final int? rank;
 
+  /// In the top right corner: a Franchise row's "Viewing" or watched tick.
+  final Widget? badge;
+
+  /// The line under the name when [named] (the year, or the kind, when null); on a TV, under the
+  /// title (none when null).
+  final String? detail;
+
   @override
   Widget build(BuildContext context) => tvLook
       // a TV: the TV look's card, the title written under it (whatever [named] says)
       ? TvCard(
           title: media.title,
+          subtitle: detail,
           onTap: () => openDetails(context, media, heroTag: heroTag),
           image: Stack(fit: StackFit.expand, children: [
             Hero(tag: heroTag, child: _image(media.poster())),
             if (rank != null) Positioned(top: 7, left: 7, child: RankTag(rank: rank!)),
+            if (badge != null) Positioned(top: 7, right: 7, child: badge!),
           ]),
         )
       : OutlineCard(
     label: media.title,
     onTap: () => openDetails(context, media, heroTag: heroTag),
-    below: named ? CardName(title: media.title, detail: media.year ?? media.kind) : null,
+    below: named ? CardName(title: media.title, detail: detail ?? media.year ?? media.kind) : null,
     builder: (hovered) => Stack(
       fit: StackFit.expand,
       children: [
         Hero(tag: heroTag, child: _cardImage(media.poster(), hovered)),
         _dimmer(hovered),
         if (rank != null) Positioned(top: 7, left: 7, child: RankTag(rank: rank!)),
+        if (badge != null) Positioned(top: 7, right: 7, child: badge!),
       ],
     ),
   );

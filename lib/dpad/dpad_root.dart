@@ -71,7 +71,8 @@ class DpadRoot extends StatefulWidget {
     return state == null || state._ring.value == 0 ? null : state._foreign;
   }
 
-  /// For tests: where that ring was last drawn, in the window.
+  /// For tests: where that ring was last drawn, in the app's own space (the window's at 100%;
+  /// at another interface size, the window's divided by it).
   @visibleForTesting
   static Rect? get debugRingRect => _DpadRootState._live?._ringRect;
 
@@ -705,10 +706,26 @@ class _DpadRootState extends State<DpadRoot> with TickerProviderStateMixin {
     final context = node.context;
     final object = context is Element && context.mounted ? context.renderObject : null;
     if (object is RenderBox && object.attached && object.hasSize) {
-      final rect = MatrixUtils.transformRect(object.getTransformTo(null), Offset.zero & object.size);
-      if (rect != _ringRect) _moved.value++;
+      if (_ringPlace(object) != _ringRect) _moved.value++;
     }
     _lookAfterFrame();
+  }
+
+  final _painter = GlobalKey();
+
+  /// Where [object] is in the ring painter's own space. Not its place in the window: the painter
+  /// is inside Settings > Appearance > Interface size's scaling, so at any size but 100% the
+  /// window's place, drawn there, was scaled a second time (the update box's ring sat up and to
+  /// the left of its button at 85%, down and to the right at 115%).
+  Rect _ringPlace(RenderBox object) {
+    final here = _painter.currentContext?.findRenderObject();
+    var transform = object.getTransformTo(null);
+    if (here is RenderBox && here.attached) {
+      try {
+        transform = object.getTransformTo(here);
+      } catch (_) {} // (a control outside it: the window's place, as before)
+    }
+    return MatrixUtils.transformRect(transform, Offset.zero & object.size);
   }
 
   void _onFollowTick(Duration elapsed) {
@@ -734,6 +751,7 @@ class _DpadRootState extends State<DpadRoot> with TickerProviderStateMixin {
         child: NotificationListener<ScrollNotification>(
           onNotification: _onScroll,
           child: CustomPaint(
+            key: _painter,
             foregroundPainter: _ForeignRing(this, FocusTheme.getFocusBorderColor(context)),
             child: widget.child,
           ),
@@ -767,8 +785,8 @@ class _ForeignRing extends CustomPainter {
     final context = node?.context;
     final object = context is Element && context.mounted ? context.renderObject : null;
     if (t == 0 || object is! RenderBox || !object.attached || !object.hasSize) return;
-    // this painter covers the window, so the control's place in the window is its place here
-    final rect = MatrixUtils.transformRect(object.getTransformTo(null), Offset.zero & object.size);
+    // (this painter covers the app, under the interface size's scaling: the control's place in it)
+    final rect = state._ringPlace(object);
     state._ringRect = rect;
     final radius = shapeAround(object) ?? const BorderRadius.all(Radius.circular(FocusTheme.defaultBorderRadius));
     final shape = radius.toRRect(rect);

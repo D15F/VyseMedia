@@ -15,7 +15,7 @@ import '../../dpad/dpad_traversal.dart' show DpadRail;
 import '../../widgets/common.dart';
 import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
-import '../../widgets/section_chrome.dart' show NetImage;
+import '../../widgets/section_chrome.dart' show NetImage, GenreChip, GenreLegend;
 import '../home/addon_home.dart' show NoMetadata, afterBuild;
 
 /// Browse everything on TMDB: a filter column on the left, sort pills and an endless poster grid
@@ -56,7 +56,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   List<CatalogRef> _fitting() {
     final q = widget.initial;
-    final tmdbOnly = widget.catalog == null && (widget.logo != null || q.providers.isNotEmpty || q.companies.isNotEmpty || q.networks.isNotEmpty || q.genres.isNotEmpty);
+    final tmdbOnly = widget.catalog == null && (widget.logo != null || q.providers.isNotEmpty || q.companies.isNotEmpty || q.networks.isNotEmpty || q.hasGenres);
     if (tmdbOnly && Addons.tmdbOn) return const <CatalogRef>[];
     bool fits(AddonCatalog c) => switch (q.type) {
       MediaType.movie => c.type == 'movie',
@@ -132,6 +132,25 @@ class _DiscoverPageState extends State<DiscoverPage> {
     _scroll.dispose();
     _filterScroll.dispose();
     super.dispose();
+  }
+
+  // With many any-of genres beside must-haves, the any-ofs are checked here (genreAsks) and a
+  // page can come back too short to scroll, so nothing would ask for more: the next page comes
+  // by itself, a few at most.
+  int _fillFor = -1, _fills = 0;
+  void _fill() {
+    final c = _c, q = c.query;
+    if (c.catalog != null || c.loading || !c.hasMore || c.error != null || !q.sides.any((tv) => q.genreAsks(tv: tv).check)) return;
+    if (_fillFor != c.generation) {
+      _fillFor = c.generation;
+      _fills = 0;
+    }
+    if (_fills >= 4) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || c.loading || !_scroll.hasClients || _scroll.position.extentAfter >= 1000) return;
+      _fills++;
+      c.loadMore();
+    });
   }
 
   void _apply(DiscoverQuery q, {bool debounce = false}) {
@@ -303,6 +322,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
         ListenableBuilder(
           listenable: _c,
           builder: (context, _) {
+            _fill();
             final cat = _c.catalog;
             // TMDB (while it's on) and your addons' catalogs, when there's a choice
             final choices = (Addons.tmdbOn && widget.catalog == null ? 1 : 0) + _catalogs.length;
@@ -970,14 +990,18 @@ class _ActiveFilters extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final q = query;
-    final pills = <(String, DiscoverQuery)>[
-      for (final g in q.genres) (g, q.copyWith(genres: {...q.genres}..remove(g))),
-      if (q.hasYears) (_yearLabel(q.yearFrom, q.yearTo), q.copyWith(yearFrom: null, yearTo: null)),
-      if (q.upcoming) ('Incl. upcoming', q.copyWith(upcoming: false)),
-      if (q.hasRating) (_ratingLabel(q.minRating, q.maxRating), q.copyWith(minRating: 0, maxRating: 10)),
-      if (q.minVotes != null) ('${_short(q.minVotes!)}+ ratings', q.copyWith(minVotes: null)),
-      if (q.language != null) (languageName(q.language), q.copyWith(language: null)),
-      for (final p in q.providers) (_providerNames[p] ?? 'Provider', q.copyWith(providers: {...q.providers}..remove(p))),
+    // (a genre's pill wears its chip's colour and mark: any of, must have, not)
+    (String, DiscoverQuery, GenreMode) genre(String g, String label, GenreMode m) => (label, q.withGenre(g, GenreMode.off), m);
+    final pills = <(String, DiscoverQuery, GenreMode)>[
+      for (final g in q.genres) genre(g, g, GenreMode.or),
+      for (final g in q.genresAnd) genre(g, 'Must have $g', GenreMode.and),
+      for (final g in q.genresNot) genre(g, 'Not $g', GenreMode.not),
+      if (q.hasYears) (_yearLabel(q.yearFrom, q.yearTo), q.copyWith(yearFrom: null, yearTo: null), GenreMode.off),
+      if (q.upcoming) ('Incl. upcoming', q.copyWith(upcoming: false), GenreMode.off),
+      if (q.hasRating) (_ratingLabel(q.minRating, q.maxRating), q.copyWith(minRating: 0, maxRating: 10), GenreMode.off),
+      if (q.minVotes != null) ('${_short(q.minVotes!)}+ ratings', q.copyWith(minVotes: null), GenreMode.off),
+      if (q.language != null) (languageName(q.language), q.copyWith(language: null), GenreMode.off),
+      for (final p in q.providers) (_providerNames[p] ?? 'Provider', q.copyWith(providers: {...q.providers}..remove(p)), GenreMode.off),
     ];
 
     return AnimatedSize(
@@ -989,12 +1013,12 @@ class _ActiveFilters extends StatelessWidget {
           : Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Wrap(spacing: 6, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
-                for (final (label, next) in pills)
+                for (final (label, next, mode) in pills)
                   FadeSlideIn(
                     key: ValueKey(label),
                     offset: 0,
                     dx: -8,
-                    child: _RemovablePill(label: label, onRemove: () => onChanged(next)),
+                    child: _RemovablePill(label: label, genre: mode, onRemove: () => onChanged(next)),
                   ),
                 Pressable(
                   onTap: () => onChanged(q.cleared()),
@@ -1015,28 +1039,36 @@ class _ActiveFilters extends StatelessWidget {
 final _providerNames = <int, String>{};
 
 class _RemovablePill extends StatelessWidget {
-  const _RemovablePill({required this.label, required this.onRemove});
+  const _RemovablePill({required this.label, required this.onRemove, this.genre = GenreMode.off});
   final String label;
   final VoidCallback onRemove;
 
+  /// A genre's pill: in its chip's colour, with its mark.
+  final GenreMode genre;
+
   @override
-  Widget build(BuildContext context) => Pressable(
-        onTap: onRemove,
-        builder: (context, hovered, _) => AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            color: VyseColors.accent.withValues(alpha: hovered ? .24 : .14),
-            border: Border.all(color: VyseColors.accent.withValues(alpha: .35)),
-          ),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-            const SizedBox(width: 4),
-            Icon(Icons.close_rounded, size: 14, color: hovered ? VyseColors.text : VyseColors.textDim),
-          ]),
+  Widget build(BuildContext context) {
+    final tint = genre == GenreMode.off ? VyseColors.accent : GenreChip.tone(genre);
+    final mark = GenreChip.mark(genre);
+    return Pressable(
+      onTap: onRemove,
+      builder: (context, hovered, _) => AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: EdgeInsets.fromLTRB(mark == null ? 10 : 7, 5, 6, 5),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: tint.withValues(alpha: hovered ? .24 : .14),
+          border: Border.all(color: tint.withValues(alpha: .35)),
         ),
-      );
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          if (mark != null) ...[Icon(mark, size: 13, color: tint), const SizedBox(width: 3)],
+          Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          const SizedBox(width: 4),
+          Icon(Icons.close_rounded, size: 14, color: hovered ? VyseColors.text : VyseColors.textDim),
+        ]),
+      ),
+    );
+  }
 }
 
 // ───────────────────────── Filter panel ─────────────────────────
@@ -1086,31 +1118,15 @@ class _FilterPanel extends StatelessWidget {
       _Segmented(
         options: const ['All', 'Movies', 'TV Shows'],
         index: q.type.index,
-        onChanged: (i) {
-          final type = MediaType.values[i];
-          // Drop genres the new catalogue can't filter by.
-          final next = q.copyWith(type: type);
-          onChanged(next.copyWith(
-            genres: {
-              for (final g in next.genres)
-                if (next.genreAvailable(DiscoverGenre.byName(g)!)) g,
-            },
-          ));
-        },
+        // Drop genres the new catalogue can't filter by.
+        onChanged: (i) => onChanged(q.copyWith(type: MediaType.values[i]).availableGenresOnly()),
       ),
       const _Label('Genres'),
+      const GenreLegend(),
+      const SizedBox(height: 10),
       Wrap(spacing: 6, runSpacing: 6, children: [
         for (final g in discoverGenres)
-          if (q.genreAvailable(g))
-            _Chip(
-              label: g.name,
-              selected: q.genres.contains(g.name),
-              onTap: () {
-                final set = {...q.genres};
-                if (!set.remove(g.name)) set.add(g.name);
-                onChanged(q.copyWith(genres: set));
-              },
-            ),
+          if (q.genreAvailable(g)) GenreChip(label: g.name, mode: q.genreMode(g.name), onTap: () => onChanged(q.cycleGenre(g.name))),
       ]),
       const _Label('Release year'),
       Wrap(spacing: 6, runSpacing: 6, children: [

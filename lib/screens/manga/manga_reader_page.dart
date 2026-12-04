@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -726,8 +725,8 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   /// A page's picture, decoded no larger than [width] × [height] device pixels (it keeps its
   /// shape, and a smaller picture stays its own size).
   static ImageProvider _sized(String url, {required double width, double? height}) => ResizeImage(
-        // (a plugin's pages may need their site's headers)
-        CachedNetworkImageProvider(url, headers: PluginComics.headersFor(url)),
+        // (a plugin's pages may need their site's headers; some sites' pages come cut up)
+        mangaPicture(url),
         width: math.max(1, width.round()),
         height: height == null ? null : math.max(1, height.round()),
         policy: ResizeImagePolicy.fit,

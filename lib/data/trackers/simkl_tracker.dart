@@ -4,13 +4,22 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import '../net.dart';
+import '../playback/watch_progress.dart' show WatchProgress;
 import 'media_ref.dart';
 import 'rate_gate.dart';
 import 'remote_library.dart';
 import 'token_store.dart';
 import 'tracker.dart';
 import 'tracker_keys.dart';
+
+/// Simkl turned a request down; [error] is its own code for why ("max_items", "id_err"…).
+class SimklRefusedException extends TrackerSkipException {
+  const SimklRefusedException(super.message, this.error);
+  final String error;
+}
 
 /// Simkl (simkl.com): what you watch, scrobbled live, and My List as its "plan to watch".
 ///
@@ -127,8 +136,9 @@ class SimklTracker {
   /// start / pause / stop. A 409 (already recorded within the hour) counts as done.
   static Future<void> scrobble(String action, MediaRef ref, double progress) async {
     final body = {..._scrobbleBody(ref), 'progress': double.parse(progress.clamp(0, 100).toStringAsFixed(2))};
-    // min_progress only works in the URL: VyseTV's own "finished" point decides, not Simkl's 80%
-    await _send('POST', '/scrobble/$action', body: body, query: const {'min_progress': '95'});
+    // the watched point (only in the URL, and the same on every call, as Simkl asks): TrackerHub
+    // sends a stop at or past it only for a watch that counts, and holds everything else below
+    await _send('POST', '/scrobble/$action', body: body, query: const {'min_progress': '80'});
   }
 
   /// Marks an episode or film watched at [at] (when the live stop didn't get through).
@@ -228,7 +238,7 @@ class SimklTracker {
 
   static Map<String, dynamic> _ids(MediaRef ref) => {
     'ids': {
-      if (ref.kind == MediaKind.anime) ...{'anilist': ?ref.anilist, 'mal': ?ref.mal} else 'tmdb': ?ref.tmdb,
+      if (ref.kind == MediaKind.anime) ...{'anilist': ?ref.anilist, 'mal': ?ref.mal} else ...{'tmdb': ?ref.tmdb, 'imdb': ?ref.imdb},
     },
   };
 
@@ -269,18 +279,27 @@ class SimklTracker {
 
   // ── reading your lists ──
 
-  /// Your whole library and your resume points: five calls. [RemoteLibrary.cursor] is Simkl's
-  /// activity time from before the read, for asking later what changed since.
+  /// The lists whose titles an import puts in My List: still to watch, being watched, or on
+  /// hold (the shows you track there). Completed and dropped ones come in as History only.
+  static const listed = {'plantowatch', 'watching', 'hold'};
+
+  /// Your whole library, on every list, with every episode watched and when, and your resume
+  /// points: five calls (more only for a library too big for one answer).
+  /// [RemoteLibrary.watchlist] is what's on plan to watch, watching or on hold, dated when it
+  /// was listed; [RemoteLibrary.history] is everything with anything watched, each with
+  /// [RemoteTitle.watched]. [RemoteLibrary.cursor] is Simkl's activity time from before the
+  /// read, for asking later what changed since.
   static Future<RemoteLibrary> library() async {
     final cursor = await _activity();
     final watchlist = <RemoteTitle>[], history = <RemoteTitle>[], resume = <RemoteTitle>[];
     for (final type in const ['movies', 'shows', 'anime']) {
       // one type at a time, as Simkl asks
-      final j = _json(await _send('GET', '/sync/all-items/$type'));
+      final j = await _allItems('/sync/all-items/$type', const {});
       for (final i in _items(j, type)) {
-        final planned = i['status'] == 'plantowatch';
-        final t = _entry(type, i);
-        if (t != null) (planned ? watchlist : history).add(t);
+        final t = entry(type, i);
+        if (t == null) continue;
+        if (t.watched.isNotEmpty) history.add(t);
+        if (listed.contains(t.status)) watchlist.add(entry(type, i, listed: true) ?? t);
       }
     }
     final p = _json(await _send('GET', '/sync/playback'));
@@ -309,74 +328,91 @@ class SimklTracker {
 
   /// What moved onto plan to watch since [since]: one call when nothing changed, two when
   /// something did. Also says which titles left it (moved to another list), and the new cursor.
+  /// (Only plan to watch: a show started here goes on Simkl's watching list by the scrobble,
+  /// and following that would put everything watched here into My List.)
   static Future<({String? cursor, List<RemoteTitle> planned, List<RemoteTitle> moved})> changes(String since) async {
     final now = await _activity();
     if (now == null || now == since) return (cursor: now ?? since, planned: <RemoteTitle>[], moved: <RemoteTitle>[]);
-    final j = _json(await _send('GET', '/sync/all-items', query: {'date_from': since}));
+    final j = await _read(await _send('GET', '/sync/all-items', query: {'date_from': since}));
     final planned = <RemoteTitle>[], moved = <RemoteTitle>[];
     for (final type in const ['movies', 'shows', 'anime']) {
       for (final i in _items(j, type)) {
-        final t = _entry(type, i, listed: true);
-        if (t != null) (i['status'] == 'plantowatch' ? planned : moved).add(t);
+        final t = entry(type, i, listed: true);
+        if (t != null) (t.status == 'plantowatch' ? planned : moved).add(t);
       }
     }
     return (cursor: now, planned: planned, moved: moved);
   }
 
-  /// Films and episodes watched on Simkl, for every title changed since [cursor] (Simkl's
-  /// activity time from the last look; null: the last 30 days), with the new cursor. One call
-  /// when nothing changed, two when something did.
+  /// Films and episodes watched on Simkl, one per film or episode, for every title changed
+  /// since [cursor] (Simkl's activity time from the last look; null: the last 30 days), with
+  /// the new cursor. One call when nothing changed, two when something did. A title completed
+  /// in one go there (no episode of it recorded on its own) comes with all its episodes.
   static Future<({String? cursor, List<RemoteTitle> watched})> watchedSince(String? cursor) async {
     final now = await _activity();
     final watched = <RemoteTitle>[];
     if (now == null || now == cursor) return (cursor: now ?? cursor, watched: watched);
     final from = cursor ?? DateTime.now().toUtc().subtract(const Duration(days: 30)).toIso8601String();
-    final j = _json(await _send('GET', '/sync/all-items', query: {'date_from': from, 'extended': 'full', 'episode_watched_at': 'yes'}));
+    final j = await _allItems('/sync/all-items', {'date_from': from});
     for (final type in const ['movies', 'shows', 'anime']) {
       for (final i in _items(j, type)) {
-        if (i['status'] == 'plantowatch') continue;
-        final m = i['movie'] ?? i['show'] ?? i['anime'];
-        if (m is! Map) continue;
-        final ids = m['ids'] is Map ? m['ids'] as Map : const {};
-        final last = asTime(i['last_watched_at']);
-        RemoteTitle title(MediaKind kind, DateTime at, [int? season, int? episode]) => RemoteTitle(
-          kind: kind,
-          at: at,
-          tmdb: asInt(ids['tmdb']),
-          imdb: ids['imdb']?.toString(),
-          tvdb: asInt(ids['tvdb']),
-          anilist: asInt(ids['anilist']),
-          mal: asInt(ids['mal']),
-          title: '${m['title'] ?? ''}',
-          year: asInt(m['year']),
-          season: season,
-          episode: episode,
-        );
-        final film = type == 'movies' || '${i['anime_type'] ?? ''}' == 'movie';
-        if (film) {
-          if (last != null && i['status'] == 'completed') watched.add(title(type == 'movies' ? MediaKind.movie : MediaKind.anime, last));
-          continue;
-        }
-        // episodes, by season (anime are counted straight through: season 0 here)
-        final seasons = [
-          for (final s in (i['seasons'] is List ? i['seasons'] as List : const []).whereType<Map>()) (asInt(s['number']), s['episodes']),
-          if (i['episodes'] is List) (null, i['episodes']),
-        ];
-        for (final (number, episodes) in seasons) {
-          for (final e in (episodes is List ? episodes : const []).whereType<Map>()) {
-            final n = asInt(e['number']);
-            final at = asTime(e['watched_at']) ?? last;
-            if (n == null || at == null) continue;
-            if (type == 'anime') {
-              watched.add(title(MediaKind.anime, at, 0, n));
-            } else if (number != null) {
-              watched.add(title(MediaKind.show, at, number, n));
-            }
-          }
-        }
+        final t = entry(type, i);
+        if (t != null) watched.addAll(perItem(t));
       }
     }
     return (cursor: now, watched: watched);
+  }
+
+  /// [t] as one title per film or episode watched, each dated when it was.
+  static List<RemoteTitle> perItem(RemoteTitle t) {
+    final out = <RemoteTitle>[];
+    for (final MapEntry(key: k, value: at) in t.watched.entries) {
+      final se = k == WatchProgress.film ? null : parseEpisode(k);
+      if (se == null && k != WatchProgress.film) continue;
+      out.add(RemoteTitle(
+        kind: t.kind,
+        at: at,
+        tmdb: t.tmdb,
+        imdb: t.imdb,
+        tvdb: t.tvdb,
+        anilist: t.anilist,
+        mal: t.mal,
+        title: t.title,
+        year: t.year,
+        season: se?.$1,
+        episode: se?.$2,
+        status: t.status,
+      ));
+    }
+    return out;
+  }
+
+  /// A /sync/all-items read with every episode watched and when, on every list. A library too
+  /// big for that in one answer (Simkl's 400 max_items) is read again with only the episodes
+  /// recorded one by one, and failing that, without the episodes of completed and dropped titles
+  /// (each of those then comes with its last episode watched).
+  static Future<Object?> _allItems(String path, Map<String, String> query) async {
+    const tries = <String?>['yes', 'original', null];
+    for (var n = 0; ; n++) {
+      final all = tries[n];
+      try {
+        return await _read(
+          await _send('GET', path, query: {...query, 'extended': 'full', 'episode_watched_at': 'yes', 'include_all_episodes': ?all}),
+        );
+      } on SimklRefusedException catch (e) {
+        if (e.error != 'max_items' || n == tries.length - 1) rethrow;
+      }
+    }
+  }
+
+  /// A big answer's JSON, read as UTF-8 (Simkl doesn't always name its charset) and, when it's
+  /// big, away from the interface.
+  static Future<Object?> _read(http.Response r) async {
+    try {
+      return await decodeJsonBytes(r.bodyBytes);
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<String?> _activity() async {
@@ -386,38 +422,92 @@ class SimklTracker {
 
   static Iterable<Map> _items(Object? j, String type) => j is Map && j[type] is List ? (j[type] as List).whereType<Map>() : const [];
 
-  /// One library row. Watched ones are dated when last watched, planned ones when listed
-  /// ([listed]: always when listed).
-  static RemoteTitle? _entry(String type, Map i, {bool listed = false}) {
+  /// One row of /sync/all-items as VyseTV takes it: its ids (Simkl sends them as strings, and
+  /// often without TMDB's), the list it's on, and everything of it watched and when
+  /// ([RemoteTitle.watched]): a completed film; each episode recorded (anime counted straight
+  /// through, as season 0); or, for a title with only a count, its episodes 1 to that count
+  /// (anime) or the last one watched (shows). Dated when last watched, or ([listed]) when it was
+  /// put on its list. Null without a title or a date.
+  @visibleForTesting
+  static RemoteTitle? entry(String type, Map i, {bool listed = false}) {
     final m = i['movie'] ?? i['show'] ?? i['anime'];
     if (m is! Map) return null;
     final ids = m['ids'] is Map ? m['ids'] as Map : const {};
-    final planned = listed || i['status'] == 'plantowatch';
-    final at = asTime(planned ? i['added_to_watchlist_at'] : i['last_watched_at']);
-    if (at == null) return null;
+    final status = i['status'] is String ? i['status'] as String : null;
     final kind = switch (type) {
       'movies' => MediaKind.movie,
       'shows' => MediaKind.show,
       _ => MediaKind.anime,
     };
-    final film = kind == MediaKind.anime && '${i['anime_type'] ?? ''}' == 'movie';
-    final last = parseEpisode(i['last_watched']);
-    final count = asInt(i['watched_episodes_count']) ?? 0;
-    final series = kind == MediaKind.anime && !film;
-    if (!planned && series && count == 0) return null;
+    final anime = kind == MediaKind.anime;
+    final film = kind == MediaKind.movie || (anime && '${i['anime_type'] ?? ''}' == 'movie');
+    final lastAt = asTime(i['last_watched_at']), addedAt = asTime(i['added_to_watchlist_at']);
+    final fallback = lastAt ?? addedAt;
+    final watched = <String, DateTime>{};
+    if (film) {
+      if (status == 'completed' && fallback != null) watched[WatchProgress.film] = fallback;
+    } else {
+      void add(int? season, Object? episodes) {
+        for (final e in (episodes is List ? episodes : const []).whereType<Map>()) {
+          final n = asInt(e['number']), at = asTime(e['watched_at']) ?? fallback;
+          if (n == null || n < 1 || at == null) continue;
+          if (anime) {
+            watched['S0E$n'] = at;
+          } else if (season != null) {
+            watched[WatchProgress.itemKey(season: season, episode: n)] = at;
+          }
+        }
+      }
+
+      for (final s in (i['seasons'] is List ? i['seasons'] as List : const []).whereType<Map>()) {
+        final n = asInt(s['number']);
+        // (an anime's specials would land on its episodes counted straight through)
+        if (n != null && (!anime || n > 0)) add(n, s['episodes']);
+      }
+      if (anime) add(null, i['episodes']);
+      final count = asInt(i['watched_episodes_count']) ?? 0;
+      if (watched.isEmpty && count > 0 && fallback != null) {
+        if (anime) {
+          for (final k in animeEpisodes(count)) {
+            watched[k] = fallback;
+          }
+        } else if (parseEpisode(i['last_watched']) case (final s, final e)) {
+          watched[WatchProgress.itemKey(season: s, episode: e)] = fallback;
+        }
+      }
+    }
+    // the episode last watched: the newest, and of ones watched at the same time the furthest
+    (int, int)? last;
+    DateTime? lastTime;
+    for (final MapEntry(key: k, value: at) in watched.entries) {
+      final se = parseEpisode(k);
+      if (se == null) continue;
+      final later = lastTime == null || at.isAfter(lastTime);
+      final further = at == lastTime && last != null && (se.$1 > last.$1 || (se.$1 == last.$1 && se.$2 > last.$2));
+      if (later || further) (last, lastTime) = (se, at);
+    }
+    last ??= film ? null : parseEpisode(i['last_watched']);
+    final at = listed
+        ? addedAt ?? fallback
+        : watched.isEmpty
+        ? fallback
+        : watched.values.reduce((a, b) => a.isAfter(b) ? a : b);
+    if (at == null) return null;
     return RemoteTitle(
       kind: kind,
       at: at,
       tmdb: asInt(ids['tmdb']),
-      imdb: ids['imdb']?.toString(),
+      imdb: ids['imdb'] == null ? null : '${ids['imdb']}',
       tvdb: asInt(ids['tvdb']),
       anilist: asInt(ids['anilist']),
       mal: asInt(ids['mal']),
       title: '${m['title'] ?? ''}',
       year: asInt(m['year']),
-      season: series ? 0 : last?.$1,
-      episode: series ? count : last?.$2,
-      episodes: series && !planned ? animeEpisodes(count) : const {},
+      season: last?.$1,
+      episode: last?.$2,
+      episodes: {for (final k in watched.keys) if (k != WatchProgress.film) k},
+      watched: watched,
+      status: status,
     );
   }
 
@@ -448,11 +538,29 @@ class SimklTracker {
   }
 
   /// The OAuth endpoints (form-encoded).
-  static Future<http.Response> _form(String path, Map<String, String> form) => simklGate.run(
-    () => netClient
-        .post(_u(path), headers: {'User-Agent': _ua, 'Accept': 'application/json'}, body: form)
-        .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Simkl timed out')),
-  );
+  static Future<http.Response> _form(String path, Map<String, String> form) async {
+    _notBlocked();
+    return simklGate.run(
+      () => netClient
+          .post(_u(path), headers: {'User-Agent': _ua, 'Accept': 'application/json'}, body: form)
+          .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Simkl timed out')),
+    );
+  }
+
+  /// Why Simkl last asked VyseTV to wait.
+  static String _waitWhy = 'Simkl asked VyseTV to wait';
+
+  static void _block(Duration d, String why) {
+    simklGate.blockFor(d);
+    _waitWhy = why;
+  }
+
+  /// While Simkl has asked VyseTV to wait (the daily allowance used up, the app held back),
+  /// calls fail at once, to be retried when it said, instead of queuing behind the wait: that
+  /// held up every other service's updates as well.
+  static void _notBlocked() {
+    if (simklGate.blocked) throw TrackerRetryException(_waitWhy, after: simklGate.blockedFor);
+  }
 
   static Future<TrackerToken>? _refreshing;
 
@@ -485,15 +593,27 @@ class SimklTracker {
     }
   }();
 
+  /// No new attempt to renew until then, while the access token still works.
+  static DateTime _refreshAgainAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   static Future<TrackerToken> _current() async {
     final t = await TokenStore.read(TrackerId.simkl);
     if (t == null) throw const TrackerAuthException('Not signed in to Simkl');
-    if (t.refresh != null && t.expiresWithin(const Duration(days: 1))) return _refresh(t);
-    return t;
+    if (t.refresh == null || !t.expiresWithin(const Duration(days: 1))) return t;
+    if (t.expiresWithin(Duration.zero)) return _refresh(t);
+    // renewed a day ahead; if that fails the token still works until then, so it's used
+    if (DateTime.now().isBefore(_refreshAgainAt)) return t;
+    try {
+      return await _refresh(t);
+    } catch (_) {
+      _refreshAgainAt = DateTime.now().add(const Duration(minutes: 10));
+      return t;
+    }
   }
 
   /// One signed API call, errors sorted into retry / sign in again / give up.
   static Future<http.Response> _send(String method, String path, {Object? body, Map<String, String> query = const {}, TrackerToken? token, bool refreshed = false}) async {
+    _notBlocked();
     final t = token ?? await _current();
     final r = await simklGate.run(() {
       final req = http.Request(method, _u(path, query))
@@ -528,18 +648,20 @@ class SimklTracker {
     if (code == 429) {
       if (error.contains('user_limit')) {
         final wait = retryAfter(r.headers, fallback: const Duration(hours: 1));
-        simklGate.blockFor(wait);
-        throw TrackerRetryException('Daily limit reached, resumes after midnight New York time', after: wait);
+        const why = 'Daily limit reached, resumes after midnight New York time';
+        _block(wait, why);
+        throw TrackerRetryException(why, after: wait);
       }
       throw TrackerRetryException('Simkl asked to slow down', after: retryAfter(r.headers, fallback: const Duration(seconds: 2)));
     }
     if (code == 412) {
       // the app itself is being held back: stop for an hour
-      simklGate.blockFor(const Duration(hours: 1));
-      throw const TrackerRetryException('Simkl is refusing VyseTV for now', after: Duration(hours: 1));
+      const why = 'Simkl is refusing VyseTV for now';
+      _block(const Duration(hours: 1), why);
+      throw const TrackerRetryException(why, after: Duration(hours: 1));
     }
     if (code >= 500) throw const TrackerRetryException('Simkl is having trouble');
     if (code == 404) throw const TrackerSkipException('Not on Simkl', unmatched: true);
-    throw TrackerSkipException(_error(j, 'Simkl refused it (HTTP $code)'));
+    throw SimklRefusedException(_error(j, 'Simkl refused it (HTTP $code)'), error);
   }
 }

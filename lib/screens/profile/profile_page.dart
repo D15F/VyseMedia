@@ -17,6 +17,7 @@ import '../../data/discord/discord_status.dart' show DiscordStatus;
 import '../../data/net.dart' show EncryptedDns;
 import '../home/addon_home.dart' show AddonHome;
 import '../home/home_look.dart';
+import '../../data/catalog/unreleased.dart';
 import '../../data/sources/film_sources/febbox.dart' show FebBoxUser;
 import '../../data/sources/film_sources/febbox_account.dart';
 import '../../data/sources/film_sources/film_sources.dart';
@@ -63,6 +64,9 @@ import '../../widgets/trackers/tracker_signin.dart';
 import '../../widgets/service_logos.dart';
 import '../../data/manga/manga_library.dart';
 import '../../dpad/dpad_traversal.dart';
+import '../../dpad/gamepad.dart' show Gamepad;
+import '../../dpad/dpad_root.dart' show backBindings;
+import '../../dpad/input_mode_tracker.dart' show InputMode, InputModeTracker;
 import '../../widgets/common.dart';
 import '../../widgets/voice_search.dart';
 import '../../widgets/page_scrollbar.dart';
@@ -70,6 +74,8 @@ import '../../widgets/section_chrome.dart';
 import '../../widgets/m3.dart';
 import '../../widgets/tv.dart';
 import 'avatar_picker.dart';
+import '../../data/profiles/profiles.dart';
+import '../profiles/profiles_page.dart' show openProfiles;
 import '../../data/usenet/newznab.dart' show Newznab;
 import '../../data/usenet/nntp.dart' show NntpResult, NntpTarget, nntpResultText, testProvider;
 import '../../data/usenet/usenet_engine.dart' show UsenetEngine;
@@ -808,6 +814,219 @@ class _Choice<T> extends StatelessWidget {
   );
 }
 
+/// One part of a long tab (Settings > Playback, Appearance): a row in the tab's list that opens
+/// its settings on their own.
+class _Part {
+  const _Part(this.title, this.blurb, this.icon, this.build);
+  final String title;
+  final String blurb;
+  final IconData icon;
+  final Widget Function(BuildContext context) build;
+}
+
+/// A tab as a short list of parts you open one at a time, instead of every setting in one long
+/// page. An open part has a Back link above it; Back (Escape, a remote's Back, a controller's B)
+/// closes it and puts focus back on its row.
+class _Parts extends StatefulWidget {
+  const _Parts({required this.tab, required this.parts});
+
+  /// The tab's name, for "Back to …".
+  final String tab;
+  final List<_Part> parts;
+
+  @override
+  State<_Parts> createState() => _PartsState();
+}
+
+class _PartsState extends State<_Parts> {
+  String? _open;
+  final _rows = <String, FocusNode>{};
+  final _back = FocusNode(debugLabel: 'Settings part: back');
+  final _inside = FocusNode(debugLabel: 'Settings part: its settings', canRequestFocus: false, skipTraversal: true);
+
+  FocusNode _row(String title) => _rows.putIfAbsent(title, () => FocusNode(debugLabel: 'Settings part: $title'));
+
+  @override
+  void dispose() {
+    for (final n in _rows.values) {
+      n.dispose();
+    }
+    _back.dispose();
+    _inside.dispose();
+    super.dispose();
+  }
+
+  bool get _dpad => InputModeTracker.currentMode == InputMode.keyboard;
+
+  /// Opened with a remote: the ring goes onto the part's first setting (Up from it is Back).
+  /// Once the part is built, and again a moment later should it have been put elsewhere.
+  void _show(String title) {
+    setState(() => _open = title);
+    if (!_dpad) return;
+    void land() {
+      if (!mounted || _open != title) return;
+      final f = FocusManager.instance.primaryFocus;
+      if (f != null && f != _back && _inside.hasFocus) return; // (already on one of its settings)
+      if (!_back.canRequestFocus) return;
+      _back.requestFocus();
+      _back.focusInDirection(TraversalDirection.down);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      land();
+      Timer(const Duration(milliseconds: 80), land);
+    });
+  }
+
+  void _close() {
+    final was = _open;
+    if (was == null) return;
+    setState(() => _open = null);
+    if (!_dpad) return;
+    // (once the list is back; and again a moment later, should the ring have been put
+    // somewhere else as the part's controls went)
+    void land() {
+      final n = _row(was);
+      if (mounted && !n.hasFocus && n.canRequestFocus) n.requestFocus();
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      land();
+      Timer(const Duration(milliseconds: 80), land);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final part = widget.parts.where((p) => p.title == _open).firstOrNull;
+    if (part == null) {
+      return Container(
+        margin: const EdgeInsets.only(bottom: 34),
+        decoration: BoxDecoration(color: _card, borderRadius: BorderRadius.circular(14), border: Border.all(color: VyseColors.stroke)),
+        child: DpadRail(
+          axis: Axis.vertical,
+          child: Column(children: [
+            for (var i = 0; i < widget.parts.length; i++) ...[
+              if (i > 0) Divider(height: 1, thickness: 1, color: VyseColors.stroke),
+              _PartRow(part: widget.parts[i], focusNode: _row(widget.parts[i].title), onTap: () => _show(widget.parts[i].title)),
+            ],
+          ]),
+        ),
+      );
+    }
+    return CallbackShortcuts(
+      bindings: backBindings(_close), // Escape, a remote's Back, a controller's B
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Transform.translate(offset: const Offset(-8, 0), child: _PartBack(label: 'Back to ${widget.tab}', focusNode: _back, onTap: _close)),
+          const SizedBox(height: 10),
+          Row(children: [
+            Icon(part.icon, size: 22, color: VyseColors.accent),
+            const SizedBox(width: 10),
+            Text(part.title,
+                style: tvLook
+                    ? Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)
+                    : const TextStyle(fontSize: 21, fontWeight: FontWeight.w800, letterSpacing: -.4)),
+          ]),
+          const SizedBox(height: 4),
+          Text(part.blurb, style: TextStyle(fontSize: 13, color: VyseColors.textDim)),
+          const SizedBox(height: 20),
+          Focus(focusNode: _inside, child: part.build(context)),
+        ],
+      ),
+    );
+  }
+}
+
+class _PartRow extends StatelessWidget {
+  const _PartRow({required this.part, required this.focusNode, required this.onTap});
+  final _Part part;
+  final FocusNode focusNode;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Pressable(
+    onTap: onTap,
+    focusNode: focusNode,
+    focusRadius: 12,
+    builder: (context, hovered, _) => AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      decoration: BoxDecoration(
+        color: hovered ? VyseColors.ink.withValues(alpha: .05) : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(children: [
+        Icon(part.icon, size: 22, color: hovered ? VyseColors.accent : VyseColors.textDim),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(part.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 3),
+            Text(part.blurb, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: VyseColors.textDim, height: 1.3)),
+          ]),
+        ),
+        const SizedBox(width: 10),
+        Icon(Icons.chevron_right_rounded, color: VyseColors.textFaint),
+      ]),
+    ),
+  );
+}
+
+/// "Back to Playback": a back link that can be given focus (the part's first stop for a remote).
+class _PartBack extends StatelessWidget {
+  const _PartBack({required this.label, required this.focusNode, required this.onTap});
+  final String label;
+  final FocusNode focusNode;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Pressable(
+    onTap: onTap,
+    focusNode: focusNode,
+    focusRadius: 8,
+    builder: (context, hovered, _) => AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      padding: const EdgeInsets.fromLTRB(6, 5, 12, 5),
+      decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), color: hovered ? VyseColors.ink.withValues(alpha: .1) : Colors.transparent),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.chevron_left_rounded, size: 20, color: hovered ? VyseColors.text : VyseColors.textDim),
+        Text(label, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: hovered ? VyseColors.text : VyseColors.textDim)),
+      ]),
+    ),
+  );
+}
+
+/// A pick from a list that is too long for a row of segments (a quality, a language).
+class _Dropdown<T> extends StatelessWidget {
+  const _Dropdown({required this.setting, required this.options, required this.label});
+  final Setting<T> setting;
+  final List<T> options;
+  final String Function(T) label;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<T>(
+    valueListenable: setting,
+    builder: (context, value, _) => PopupMenuButton<T>(
+      tooltip: '',
+      color: VyseColors.surfaceHi,
+      initialValue: value,
+      onSelected: setting.set,
+      itemBuilder: (_) => [for (final o in options) PopupMenuItem(value: o, height: 38, child: Text(label(o)))],
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 10, 10, 10),
+        decoration: BoxDecoration(color: VyseColors.ink.withValues(alpha: .07), borderRadius: BorderRadius.circular(10)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Text(label(value), style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
+          const SizedBox(width: 6),
+          Icon(Icons.expand_more_rounded, size: 18, color: VyseColors.textDim),
+        ]),
+      ),
+    ),
+  );
+}
+
 // ───────────────────────── Tabs ─────────────────────────
 
 class _AccountTab extends StatelessWidget {
@@ -868,6 +1087,17 @@ class _AccountTab extends StatelessWidget {
               title: 'Display name',
               subtitle: name,
               trailing: _SmallButton(label: 'Rename', onTap: () => _rename(context)),
+            ),
+          ),
+          // Who's watching? (profiles/profiles_page.dart)
+          ValueListenableBuilder<List<Profile>>(
+            valueListenable: Profiles.list,
+            builder: (context, list, _) => _Row(
+              title: 'Profiles',
+              subtitle: list.isEmpty
+                  ? 'Up to ${Profiles.most} people, each with their own Continue watching, lists, settings and Trakt, Simkl and AniList'
+                  : 'Watching as ${Profiles.current?.name ?? 'you'} · ${list.length} of ${Profiles.most} profiles',
+              trailing: _SmallButton(label: list.isEmpty ? 'Add a profile' : 'Switch', onTap: () => openProfiles(context)),
             ),
           ),
         ],
@@ -986,6 +1216,7 @@ class _ConnectedServices extends StatelessWidget {
       if (s.pending > 0) '${s.pending} waiting' else if (s.lastSync != null) 'updated ${_ago(s.lastSync!)}',
       if (s.note != null && s.pending > 0) s.note!,
       if (s.unmatched > 0) '${s.unmatched} not found there',
+      if (s.problem != null) "last update didn't go through: ${s.problem}",
     ].join(' · ');
   }
 
@@ -1026,7 +1257,9 @@ class _ConnectedServices extends StatelessWidget {
               if (s.connected && !s.reconnect)
                 _Row(
                   title: 'Import from ${id.label}',
-                  subtitle: 'Your watchlist into My List, what you watched into History',
+                  subtitle: id == TrackerId.simkl
+                      ? 'Plan to watch, watching and on hold into My List; every film and episode you watched ticked in History'
+                      : 'Your watchlist into My List, what you watched into History',
                   trailing: _SmallButton(label: 'Import', onTap: () => importFromTracker(context, id)),
                 ),
               if (s.connected && id == TrackerId.anilist)
@@ -1261,75 +1494,165 @@ class _AppearanceTab extends StatelessWidget {
   const _AppearanceTab();
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      _Section(title: 'Look', children: [
-        // VyseTV's own (navy, the theme glowing behind) or Solid (the theme colours everything)
-        ValueListenableBuilder<String>(
-          valueListenable: AppSettings.themeStyle,
-          builder: (context, style, _) => _Row(
-            title: 'Style',
-            subtitle: style == 'solid'
-                ? "Solid: the whole app in your theme's colours, no glow"
-                : 'VyseTV: deep navy, your theme in the accents and glowing behind the pages',
-            below: _Segmented<String>(
-              setting: AppSettings.themeStyle,
-              options: const ['glow', 'solid'],
-              label: (s) => s == 'solid' ? 'Solid' : 'VyseTV',
+  Widget build(BuildContext context) => _Parts(
+    tab: 'Appearance',
+    parts: [
+      _Part('Look', 'Style, light or dark, interface size and the theme', Icons.palette_outlined, (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+            _Section(title: 'Look', children: [
+              // VyseTV's own (navy, the theme glowing behind) or Solid (the theme colours everything)
+              ValueListenableBuilder<String>(
+                valueListenable: AppSettings.themeStyle,
+                builder: (context, style, _) => _Row(
+                  title: 'Style',
+                  subtitle: style == 'solid'
+                      ? "Solid: the whole app in your theme's colours, no glow"
+                      : 'VyseTV: deep navy, your theme in the accents and glowing behind the pages',
+                  below: _Segmented<String>(
+                    setting: AppSettings.themeStyle,
+                    options: const ['glow', 'solid'],
+                    label: (s) => s == 'solid' ? 'Solid' : 'VyseTV',
+                  ),
+                ),
+              ),
+              // light or dark (a TV is always dark)
+              if (!PlatformDetector.isTV())
+                _Row(
+                  title: 'Light or dark',
+                  subtitle: 'Dark by default. System follows your device',
+                  below: _Segmented<String>(
+                    setting: AppSettings.themeMode,
+                    options: const ['dark', 'light', 'system'],
+                    label: (m) => switch (m) {
+                      'light' => 'Light',
+                      'system' => 'System',
+                      _ => 'Dark',
+                    },
+                  ),
+                ),
+              const _ScaleRow(),
+            ]),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 34),
+              child: ValueListenableBuilder(
+                valueListenable: AppSettings.themeId,
+                builder: (context, id, _) => LayoutBuilder(
+                  builder: (context, c) {
+                    const gap = 14.0;
+                    final cols = c.maxWidth > 760 ? 3 : (c.maxWidth > 460 ? 2 : 1);
+                    final w = (c.maxWidth - gap * (cols - 1)) / cols;
+                    return Wrap(
+                      spacing: gap,
+                      runSpacing: gap,
+                      children: [
+                        for (final t in appThemes)
+                          SizedBox(
+                            width: w,
+                            child: _ThemeCard(theme: t, selected: t.id == id, onTap: () => AppSettings.themeId.set(t.id)),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ),
             ),
-          ),
-        ),
-        // light or dark (a TV is always dark)
-        if (!PlatformDetector.isTV())
+        ],
+      )),
+      _Part('Home', 'Cards, rows, the hero, and titles not out yet', Icons.home_outlined, (context) => const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [_HomeLookSection(), _UnreleasedSection()],
+      )),
+      _Part('Title pages', 'What a film or show page shows', Icons.movie_outlined, (context) => const _TitlePagesSection()),
+      _Part('Player', 'What shows over the video', Icons.smart_display_outlined, (context) => _Section(
+        title: 'Player',
+        children: [
           _Row(
-            title: 'Light or dark',
-            subtitle: 'Dark by default. System follows your device',
-            below: _Segmented<String>(
-              setting: AppSettings.themeMode,
-              options: const ['dark', 'light', 'system'],
-              label: (m) => switch (m) {
-                'light' => 'Light',
-                'system' => 'System',
-                _ => 'Dark',
-              },
-            ),
+            title: 'Content warning',
+            subtitle: "For a few seconds when a film or an episode starts: its age rating and what's in it "
+                '(violence, language, nudity, drugs), top left',
+            trailing: _Toggle(AppSettings.contentWarning),
           ),
-        const _ScaleRow(),
-      ]),
-      Padding(
-        padding: const EdgeInsets.only(bottom: 34),
-        child: ValueListenableBuilder(
-          valueListenable: AppSettings.themeId,
-          builder: (context, id, _) => LayoutBuilder(
-            builder: (context, c) {
-              const gap = 14.0;
-              final cols = c.maxWidth > 760 ? 3 : (c.maxWidth > 460 ? 2 : 1);
-              final w = (c.maxWidth - gap * (cols - 1)) / cols;
-              return Wrap(
-                spacing: gap,
-                runSpacing: gap,
-                children: [
-                  for (final t in appThemes)
-                    SizedBox(
-                      width: w,
-                      child: _ThemeCard(theme: t, selected: t.id == id, onTap: () => AppSettings.themeId.set(t.id)),
-                    ),
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-      const _HomeLookSection(),
+          if (_handheld) const _SidewaysRow(),
+        ],
+      )),
       if (PlatformDetector.isTV())
-        _Section(
+        _Part('Interface', 'Animations, frame timing and the renderer on this TV', Icons.tv_rounded, (context) => _Section(
           title: 'Interface',
           children: [const _LeanRow(), const _FrameTimingRow(), if (defaultTargetPlatform == TargetPlatform.android) const _RendererRow()],
-        ),
-      if (_handheld) const _Section(title: 'Player', children: [_SidewaysRow()]),
-      const _Navigation(),
+        )),
+      _Part('Navigation', 'The tabs in the navigation bar and their order', Icons.view_sidebar_outlined, (context) => const _Navigation()),
     ],
+  );
+}
+
+/// Settings > Appearance > Home: where titles that are not out yet show (data/catalog/unreleased.dart).
+class _UnreleasedSection extends StatelessWidget {
+  const _UnreleasedSection();
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<String>(
+    valueListenable: AppSettings.unreleased,
+    builder: (context, _, _) {
+      final mode = Unreleased.mode;
+      return _Section(
+        title: 'Not out yet',
+        children: [
+          _Row(
+            title: 'Unreleased titles',
+            subtitle: mode.blurb,
+            below: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: _Choice<UnreleasedMode>(
+                value: mode,
+                options: UnreleasedMode.values,
+                label: (m) => m.label,
+                onChanged: (m) => AppSettings.unreleased.set(m.name),
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+/// Settings > Appearance > Title pages.
+class _TitlePagesSection extends StatelessWidget {
+  const _TitlePagesSection();
+
+  @override
+  Widget build(BuildContext context) => _Section(
+    title: 'Title pages',
+    children: [
+      _Row(
+        title: 'Complete franchise',
+        subtitle: "A film's page lists every film of its series, numbered in release order, in a Franchise tab",
+        trailing: _Toggle(AppSettings.franchise),
+      ),
+    ],
+  );
+}
+
+/// Settings > Playback > Controllers: game controllers drive the app as a remote does
+/// (dpad/gamepad.dart).
+class _ControllersSection extends StatelessWidget {
+  const _ControllersSection();
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<String?>(
+    valueListenable: Gamepad.instance.connected,
+    builder: (context, name, _) => _Section(
+      title: 'Controllers',
+      children: [
+        _Row(
+          title: 'Game controllers',
+          subtitle: '${name != null ? '$name connected. ' : ''}A or Cross selects, B or Circle goes back, X or Square opens the menu, '
+              'Y or Start plays and pauses, the bumpers skip episodes and the triggers seek',
+          trailing: _Toggle(AppSettings.gamepad),
+        ),
+      ],
+    ),
   );
 }
 
@@ -1766,10 +2089,20 @@ class _ThemeCard extends StatelessWidget {
 class _PlaybackTab extends StatelessWidget {
   const _PlaybackTab();
 
+  static const _qualities = ['auto', 'best', '2160', '1080', '720', '480'];
+
+  static String _quality(String q) => switch (q) {
+    'best' => 'Best there is',
+    '2160' => '4K',
+    'auto' => 'Automatic',
+    _ => '${q}p',
+  };
+
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      _Section(
+  Widget build(BuildContext context) => _Parts(
+    tab: 'Playback',
+    parts: [
+      _Part('Player', 'The engine, streaming mode, picture-in-picture and brightness', Icons.play_circle_outline_rounded, (context) => _Section(
         title: 'Player',
         children: [
           if (PlayerEngine.offered) const _EngineRow(),
@@ -1782,7 +2115,6 @@ class _PlaybackTab extends StatelessWidget {
                   'Off: files go to the TV as they are',
               trailing: _Toggle(AppSettings.tvConverter),
             ),
-          const _RecentPlaybacksRow(),
           _Row(
             title: 'Streaming mode',
             subtitle: "On: videos play right away from VyseTV's servers. Off: pick a source from your addons first",
@@ -1792,7 +2124,7 @@ class _PlaybackTab extends StatelessWidget {
             title: 'Autoplay the best source',
             subtitle: 'With streaming mode off: the Next episode button plays the best match from your addons. '
                 'Nothing starts by itself, and opening a title still shows its sources first. '
-                'What counts as best is yours to set: the Autoplay order below',
+                'What counts as best is yours to set: Autoplay order',
             trailing: _Toggle(AppSettings.autoplayBest),
           ),
           _Row(
@@ -1800,8 +2132,60 @@ class _PlaybackTab extends StatelessWidget {
             subtitle: 'Play torrent sources. You connect directly to other people, who can see your IP address',
             trailing: _Toggle(AppSettings.p2pStreaming),
           ),
+          ValueListenableBuilder<int>(
+            valueListenable: AppSettings.videoBrightness,
+            builder: (context, b, _) => _Row(
+              title: 'Brightness',
+              subtitle: b == 100
+                  ? 'The picture as it comes. Brighter helps dark films, dimmer helps at night. On this device'
+                  : 'The picture at $b%. Also in the player: [ dimmer, ] brighter, \\ as it comes',
+              below: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: _Segmented<int>(setting: AppSettings.videoBrightness, options: const [70, 85, 100, 115, 130, 160, 200], label: (v) => '$v%'),
+              ),
+            ),
+          ),
+          const _RecentPlaybacksRow(),
+        ],
+      )),
+      _Part('Quality and sound', 'The quality a video starts in, and its language', Icons.high_quality_outlined, (context) => _Section(
+        title: 'Quality and sound',
+        children: [
+          ValueListenableBuilder<String>(
+            valueListenable: AppSettings.preferredQuality,
+            builder: (context, q, _) => _Row(
+              title: 'Preferred quality',
+              subtitle: switch (q) {
+                'auto' => 'Each source starts where it plays best (most on 1080p). The player\'s Quality menu changes it',
+                'best' => 'The highest a source has, 4K when there is one',
+                _ => '${_quality(q)} when a source has it, or the nearest below',
+              },
+              trailing: _Dropdown<String>(setting: AppSettings.preferredQuality, options: _qualities, label: _quality),
+            ),
+          ),
+          _Row(
+            title: 'Audio language',
+            subtitle: "The sound a video starts in when it has several. If it doesn't have that language, its own default plays",
+            trailing: _Dropdown<String>(
+              setting: AppSettings.audioLanguage,
+              options: const ['', ...subtitleLanguages],
+              label: (l) => l.isEmpty ? "The video's own" : l,
+            ),
+          ),
+        ],
+      )),
+      _Part('Episodes', 'Next episode, its countdown, skip buttons and seeking', Icons.video_library_outlined, (context) => _Section(
+        title: 'Episodes',
+        children: [
           _Row(title: 'Auto next episode', subtitle: 'Play the next episode when one ends', trailing: _Toggle(AppSettings.autoNext)),
-          _Row(title: 'Auto-enable subtitles', subtitle: 'Turn on captions in your language when a video starts', trailing: _Toggle(AppSettings.autoSubtitles)),
+          ValueListenableBuilder<int>(
+            valueListenable: AppSettings.autoNextSeconds,
+            builder: (context, s, _) => _Row(
+              title: 'Next episode countdown',
+              subtitle: 'The next episode starts ${s}s after the card comes up',
+              below: _Segmented<int>(setting: AppSettings.autoNextSeconds, options: const [5, 10, 15, 30, 60], label: (v) => '${v}s'),
+            ),
+          ),
           ValueListenableBuilder(
             valueListenable: AppSettings.seekSeconds,
             builder: (context, s, _) => _Row(
@@ -1812,10 +2196,11 @@ class _PlaybackTab extends StatelessWidget {
           ),
           const _SkipButtons(),
         ],
-      ),
-      const _AutoplayOrder(),
-      if (Torrents.supported) const _TorrentSection(),
-      const _NetworkSection(),
+      )),
+      _Part('Autoplay order', 'What counts as the best source for the Next episode button', Icons.format_list_numbered_rounded, (context) => const _AutoplayOrder()),
+      _Part('Controllers', 'Xbox, PlayStation and other game controllers', Icons.sports_esports_outlined, (context) => const _ControllersSection()),
+      if (Torrents.supported) _Part('Torrents', 'The torrent engine and its limits', Icons.swap_vert_rounded, (context) => const _TorrentSection()),
+      _Part('Network', 'Encrypted DNS', Icons.lan_outlined, (context) => const _NetworkSection()),
     ],
   );
 }
@@ -2426,15 +2811,21 @@ class _SubtitlesTab extends StatelessWidget {
         children: [
           _Row(
             title: 'Default language',
-            subtitle: "If a video doesn't have it, no subtitles are loaded.",
-            trailing: ValueListenableBuilder(
-              valueListenable: AppSettings.subtitleLanguage,
-              builder: (context, lang, _) => PopupMenuButton<String>(
+            subtitle: "If a video doesn't have it, no subtitles are loaded. Off: every video starts without subtitles",
+            trailing: ListenableBuilder(
+              listenable: Listenable.merge([AppSettings.subtitleLanguage, AppSettings.autoSubtitles]),
+              builder: (context, _) {
+                final lang = AppSettings.autoSubtitles.value ? AppSettings.subtitleLanguage.value : 'Off';
+                return PopupMenuButton<String>(
                 tooltip: '',
                 color: VyseColors.surfaceHi,
                 initialValue: lang,
-                onSelected: AppSettings.subtitleLanguage.set,
-                itemBuilder: (_) => [for (final l in subtitleLanguages) PopupMenuItem(value: l, height: 38, child: Text(l))],
+                onSelected: (l) {
+                  // Off is Auto-enable subtitles off; a language turns it back on
+                  AppSettings.autoSubtitles.set(l != 'Off');
+                  if (l != 'Off') AppSettings.subtitleLanguage.set(l);
+                },
+                itemBuilder: (_) => [for (final l in ['Off', ...subtitleLanguages]) PopupMenuItem(value: l, height: 38, child: Text(l))],
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(16, 10, 10, 10),
                   decoration: BoxDecoration(color: VyseColors.ink.withValues(alpha: .07), borderRadius: BorderRadius.circular(10)),
@@ -2447,7 +2838,8 @@ class _SubtitlesTab extends StatelessWidget {
                     ],
                   ),
                 ),
-              ),
+              );
+              },
             ),
           ),
         ],

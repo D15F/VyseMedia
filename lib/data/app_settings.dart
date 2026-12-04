@@ -95,6 +95,15 @@ class AppSettings {
   static final homeLogos = Setting<bool>('look.home.logos', true);
   static final homeNames = Setting<bool>('look.home.names', false);
 
+  /// A film's page lists every film of its series in release order, in a Franchise tab of its
+  /// own (Settings > Appearance). Off: no Franchise tab.
+  static final franchise = Setting<bool>('look.franchise', true);
+
+  /// Where titles not out yet show (Settings > Appearance > Unreleased titles): 'browse' (not on
+  /// Home, Discover or catalog rows, but Search finds them), 'everywhere' (not in Search
+  /// either) or 'show' (everything). Read through Unreleased (data/catalog/unreleased.dart).
+  static final unreleased = Setting<String>('look.unreleased', 'browse');
+
   // My List page
   static final myListGrid = Setting<bool>('list.grid', true);
   static final myListSort = Setting<int>('list.sort', 0);
@@ -129,6 +138,29 @@ class AppSettings {
   static final autoplayRest = Setting<bool>('play.autoplayRest', true);
   static final autoSubtitles = Setting<bool>('play.autoSubs', true);
   static final seekSeconds = Setting<int>('play.seek', 10);
+
+  /// The quality a link starts on when it comes in several (Settings > Playback > Quality):
+  /// 'auto' (as each source plays best: most start on 1080p, CNO on its 4K), 'best' (the
+  /// highest there is), or a height: '2160', '1080', '720', '480' (that, or the nearest below).
+  static final preferredQuality = Setting<String>('play.quality', 'auto');
+
+  /// Seconds the Next episode countdown runs before it plays by itself (5 to 60).
+  static final autoNextSeconds = Setting<int>('play.autoNextSeconds', 10);
+
+  /// The sound a video starts in when it has several, by language name ('English', 'Japanese'),
+  /// or '' for the video's own default.
+  static final audioLanguage = Setting<String>('play.audioLang', '');
+
+  /// The picture's brightness in the player, in percent (50 to 200; 100 is as it comes).
+  static final videoBrightness = Setting<int>('device.brightness', 100);
+
+  /// The content warning (rating and what's in it) the player shows for a few seconds when a
+  /// film or an episode starts (Settings > Appearance > Player).
+  static final contentWarning = Setting<bool>('look.contentWarning', true);
+
+  /// Streaming mode off: the source each title was last played from (data/sources/last_source.dart),
+  /// on this device only.
+  static final lastSources = Setting<String>('device.lastSources', '{}');
   // Skip buttons the player doesn't offer (SegmentKind names, comma-separated: intro, recap,
   // preview, credits); that part then just plays
   static final skipButtonsOff = Setting<String>('play.skipOff', '');
@@ -287,9 +319,15 @@ class AppSettings {
   static final discord = Setting<bool>('device.discord', true);
   static final discordTitles = Setting<bool>('device.discord.titles', true);
 
+  // Game controllers: an Xbox, PlayStation, Switch Pro or other controller moves the focus,
+  // presses, goes back, and plays, pauses, seeks and skips in the player (dpad/gamepad.dart).
+  // Off: the app leaves controllers alone (an Android device's own handling of one stays). This
+  // device's own, never synced.
+  static final gamepad = Setting<bool>('device.gamepad', true);
+
   static List<Setting<Object?>> get _all => [
         displayName, avatarUrl, avatarLabel, themeId, themeMode, themeStyle, phoneNav, uiScale, navOrder, navOff,
-        homeCards, homeCardSize, homeHero, homeCategories, homeLogos, homeNames,
+        homeCards, homeCardSize, homeHero, homeCategories, homeLogos, homeNames, franchise, unreleased,
         addons, streamingMode, autoNext, autoplayBest, autoplayOrder, autoplayRest, autoSubtitles, seekSeconds, skipButtonsOff, p2pStreaming, sourceOrder, sourcesOff, trackAniList, trackRewatches, simklScrobble, simklList, simklHistory,
         traktScrobble, traktList, traktHistory,
         subtitleLanguage, autoSyncSubtitles, subtitleSize, subtitleColor,
@@ -300,7 +338,8 @@ class AppSettings {
         torrentMemory, torrentPreload, torrentConnections, torrentUpload, torrentTrackers, publicTrackers, myListGrid, myListSort, partyMembers, partySounds, partyMuted, animeAdult, animeAudio,
         usenetAllowPrivate, usenetSearchUserAgent, usenetDownloadUserAgent, usenetFallback, usenetFallbackMax, usenetHoleFilling, usenetMaxMissing,
         usenetMaxConsecutiveMissing, usenetPrefetch, usenetCacheNzb, usenetFastMkv, usenetFastNzb, usenetPrewarm, usenetProfile, usenetReadAhead, usenetMaxConnections,
-        dns, dnsUrl, discord, discordTitles,
+        dns, dnsUrl, discord, discordTitles, gamepad,
+        preferredQuality, autoNextSeconds, audioLanguage, videoBrightness, contentWarning, lastSources,
       ];
 
   static Future<void> initialize() async {
@@ -310,6 +349,9 @@ class AppSettings {
       if (v != null && (s.fallback == null || v.runtimeType == s.fallback.runtimeType)) s.value = v;
     }
   }
+
+  /// Every setting's saved name (a new profile can start with the settings of the one in use).
+  static Set<String> get keys => {for (final s in _all) s.key};
 
   static void _save(String key, Object? v) {
     final p = _prefs;

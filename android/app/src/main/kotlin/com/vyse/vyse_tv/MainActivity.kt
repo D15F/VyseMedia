@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
@@ -15,7 +16,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.speech.RecognizerIntent
 import android.util.Rational
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -47,6 +50,7 @@ import io.flutter.embedding.engine.FlutterShellArgs
 import io.flutter.plugin.common.MethodChannel
 import androidx.core.content.FileProvider
 import java.io.File
+import kotlin.math.abs
 
 /**
  * Hosts the player (android/app/src/main/kotlin/com/vyse/player, copied
@@ -239,6 +243,127 @@ class MainActivity : FlutterActivity() {
     return super.dispatchKeyEvent(event)
   }
 
+  // ── Game controllers (lib/dpad/gamepad.dart) ──
+  //
+  // Android sends a controller's buttons, and on most its D-pad, as keys, which reach the app as
+  // they are. Its sticks and triggers, and the D-pad of a controller that reports it as a hat,
+  // come as motion. Of that Android itself makes arrows of the left stick and the hat, with no
+  // dead zone to speak of (a stick resting near the edge flickers, a push across the diagonal
+  // presses two arrows), and drops the triggers. While the app's controller setting is on, the
+  // motion goes to the app instead, which reads it as on every other platform. Not while a
+  // keyboard is up: its keys are moved between with the D-pad, so the motion stays Android's.
+  private var gamepadChannel: MethodChannel? = null
+  private var gamepadHatX = 0
+  private var gamepadHatY = 0
+  private var gamepadLt = false
+  private var gamepadRt = false
+  private var gamepadStickX = 0f
+  private var gamepadStickY = 0f
+  // the last motion went to Android (a keyboard was up), and what the app held was let go
+  private var gamepadPassedOn = false
+  private var gamepadWatching = false
+
+  override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+    val channel = gamepadChannel
+    if (gamepadOn && channel != null && event.isFromSource(InputDevice.SOURCE_JOYSTICK) &&
+      event.actionMasked == MotionEvent.ACTION_MOVE
+    ) {
+      if (!nativeTextInputFocused && !isImeVisible()) {
+        gamepadPassedOn = false
+        readGamepad(event, channel)
+        return true
+      }
+      if (!gamepadPassedOn) {
+        gamepadPassedOn = true
+        letGoOfGamepad(channel)
+      }
+    }
+    return super.dispatchGenericMotionEvent(event)
+  }
+
+  private fun readGamepad(event: MotionEvent, channel: MethodChannel) {
+    fun button(name: String, down: Boolean) = channel.invokeMethod("button", mapOf("name" to name, "down" to down))
+    fun hat(value: Float) = if (value > 0.5f) 1 else if (value < -0.5f) -1 else 0
+
+    val hatX = hat(event.getAxisValue(MotionEvent.AXIS_HAT_X))
+    if (hatX != gamepadHatX) {
+      if (gamepadHatX != 0) button(if (gamepadHatX < 0) "left" else "right", false)
+      if (hatX != 0) button(if (hatX < 0) "left" else "right", true)
+      gamepadHatX = hatX
+    }
+    // (a hat's -1 is up)
+    val hatY = hat(event.getAxisValue(MotionEvent.AXIS_HAT_Y))
+    if (hatY != gamepadHatY) {
+      if (gamepadHatY != 0) button(if (gamepadHatY < 0) "up" else "down", false)
+      if (hatY != 0) button(if (hatY < 0) "up" else "down", true)
+      gamepadHatY = hatY
+    }
+
+    // A trigger goes down past half way and comes up under a quarter, so one held near the
+    // middle cannot flicker. Some controllers call theirs brake and gas.
+    val lt = maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE))
+    if (!gamepadLt && lt > 0.5f || gamepadLt && lt < 0.25f) {
+      gamepadLt = !gamepadLt
+      button("lt", gamepadLt)
+    }
+    val rt = maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS))
+    if (!gamepadRt && rt > 0.5f || gamepadRt && rt < 0.25f) {
+      gamepadRt = !gamepadRt
+      button("rt", gamepadRt)
+    }
+
+    // the left stick, once it has moved a little from where it was last sent (Android's y grows
+    // downwards; the app's goes up)
+    val x = event.getAxisValue(MotionEvent.AXIS_X)
+    val y = -event.getAxisValue(MotionEvent.AXIS_Y)
+    if (abs(x - gamepadStickX) > 0.02f || abs(y - gamepadStickY) > 0.02f) {
+      gamepadStickX = x
+      gamepadStickY = y
+      channel.invokeMethod("stick", mapOf("x" to x.toDouble(), "y" to y.toDouble()))
+    }
+  }
+
+  /** Forgets what the motion held; [channel] given, the app lets go of it too. */
+  private fun letGoOfGamepad(channel: MethodChannel?) {
+    gamepadHatX = 0
+    gamepadHatY = 0
+    gamepadLt = false
+    gamepadRt = false
+    gamepadStickX = 0f
+    gamepadStickY = 0f
+    channel?.invokeMethod("reset", null)
+  }
+
+  // A controller coming or going: its name for Settings, and what a gone one held is let go
+  // (no motion comes from a controller that has gone, to say its stick is back in the middle).
+  private val gamepadDevices = object : InputManager.InputDeviceListener {
+    override fun onInputDeviceAdded(deviceId: Int) = reportGamepads()
+
+    override fun onInputDeviceChanged(deviceId: Int) = reportGamepads()
+
+    override fun onInputDeviceRemoved(deviceId: Int) {
+      letGoOfGamepad(gamepadChannel)
+      reportGamepads()
+    }
+  }
+
+  private fun watchGamepads(on: Boolean) {
+    if (on == gamepadWatching) return
+    gamepadWatching = on
+    val input = getSystemService(Context.INPUT_SERVICE) as InputManager
+    if (on) input.registerInputDeviceListener(gamepadDevices, null) else input.unregisterInputDeviceListener(gamepadDevices)
+  }
+
+  /** The first controller connected (sticks as well as buttons: not a remote), by name. */
+  private fun reportGamepads() {
+    val channel = gamepadChannel ?: return
+    if (!gamepadOn) return
+    val pad = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }.firstOrNull {
+      !it.isVirtual && it.supportsSource(InputDevice.SOURCE_GAMEPAD) && it.supportsSource(InputDevice.SOURCE_JOYSTICK)
+    }
+    channel.invokeMethod("connected", pad?.name)
+  }
+
   // ── Player: video under a transparent Flutter ──
 
   // Keep Flutter in the normal View hierarchy so the player's video/subtitle
@@ -266,6 +391,9 @@ class MainActivity : FlutterActivity() {
   override fun onStop() {
     activityStarted = false
     if (TvDetection.isTv(this)) flutterSurfaceReconnectPending = true
+    // (a controller's motion goes to the app in front)
+    watchGamepads(false)
+    letGoOfGamepad(gamepadChannel)
     super.onStop()
   }
 
@@ -273,6 +401,10 @@ class MainActivity : FlutterActivity() {
     super.onStart()
     activityStarted = true
     tryReconnectFlutterSurface()
+    if (gamepadOn) {
+      watchGamepads(true)
+      reportGamepads()
+    }
   }
 
   // Some TV firmware keeps an "available" TextureView while invalidating its
@@ -313,6 +445,22 @@ class MainActivity : FlutterActivity() {
     // VyseTV: music and audiobooks in the media notification and on the lock screen (phones)
     NowPlayingBridge.attach(flutterEngine.dartExecutor.binaryMessenger, this)
 
+    // VyseTV: game controllers (see dispatchGenericMotionEvent). The app says whether its
+    // setting has them on, at its start and whenever that changes.
+    gamepadChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/gamepad").also { channel ->
+      channel.setMethodCallHandler { call, result ->
+        if (call.method != "enable") {
+          result.notImplemented()
+          return@setMethodCallHandler
+        }
+        gamepadOn = call.arguments as? Boolean ?: false
+        letGoOfGamepad(null)
+        watchGamepads(gamepadOn && activityStarted)
+        reportGamepads()
+        result.success(null)
+      }
+    }
+
     // Upstream's device signals: lib/core/platform/device_performance.dart picks the lighter
     // visual tier from them on a weak box (no focus glow, instant focus animations, smaller caches)
     MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/device").setMethodCallHandler { call, result ->
@@ -341,6 +489,23 @@ class MainActivity : FlutterActivity() {
           }
           runOnUiThread { result.success(answers) }
         }.start()
+        return@setMethodCallHandler
+      }
+      // VyseTV: start again (another profile was picked: its data is put in place as the app
+      // starts, lib/data/profiles/profiles.dart)
+      if (call.method == "restartApp") {
+        val pm = packageManager
+        val launch = pm.getLaunchIntentForPackage(packageName) ?: pm.getLeanbackLaunchIntentForPackage(packageName)
+        val component = launch?.component
+        if (component == null) {
+          result.success(false)
+          return@setMethodCallHandler
+        }
+        result.success(true)
+        window.decorView.postDelayed({
+          startActivity(Intent.makeRestartActivityTask(component))
+          Runtime.getRuntime().exit(0)
+        }, 250)
         return@setMethodCallHandler
       }
       // VyseTV: the app drew its first frames, so a renderer picked by hand stays (RendererChoice)
@@ -495,6 +660,7 @@ class MainActivity : FlutterActivity() {
 
   override fun onDestroy() {
     externalPlayerChannel.dispose()
+    watchGamepads(false)
     super.onDestroy()
     alive--
   }
@@ -568,6 +734,12 @@ class MainActivity : FlutterActivity() {
   companion object {
     /** Screens of the app open now (the media service lets the kept engine go only with none). */
     @Volatile private var alive = 0
+
+    /**
+     * Whether the app's controller setting is on (lib/dpad/gamepad.dart says so once, at its
+     * start). Kept with the engine rather than the screen: on a phone the engine outlives it.
+     */
+    private var gamepadOn = false
 
     private const val KEPT_ENGINE = "vyse_main"
 

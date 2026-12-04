@@ -40,6 +40,12 @@ class RateGate {
 
   bool get blocked => _blockedUntil.isAfter(DateTime.now());
 
+  /// How much longer the service asked to be left alone (zero when it hasn't).
+  Duration get blockedFor {
+    final left = _blockedUntil.difference(DateTime.now());
+    return left.isNegative ? Duration.zero : left;
+  }
+
   Future<void> _acquire() async {
     while (true) {
       final now = DateTime.now();

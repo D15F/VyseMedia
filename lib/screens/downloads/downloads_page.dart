@@ -7,17 +7,23 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/layout.dart';
 import '../../core/platform/tizen_tv.dart';
 import '../../core/theme.dart';
+import '../../core/nav.dart';
 import '../../data/downloads/downloads.dart';
+import '../../data/manga/manga_downloads.dart';
+import '../../data/manga/manga_library.dart' show ChapterLabel;
 import '../../data/playback/outside_play.dart';
 import '../../data/playback/stream_proxy.dart';
+import '../../data/subtitles/subtitles.dart' as sub;
 import '../../widgets/common.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
 import '../../widgets/dialogs/torrent_file_dialog.dart' show bytesLabel;
+import '../manga/manga_reader_page.dart' show openReader;
 import '../search/open_link.dart';
 
-/// Downloads: what you saved from the player's More menu. What's still coming shows how far it
-/// is; what's finished plays in the player, with or without the internet.
+/// Downloads: what you saved from the player's More menu, and manga from a series' Download
+/// (one card a series, opening its chapters). What's still coming shows how far it is; what's
+/// finished plays in the player, or reads in the reader, with or without the internet.
 class DownloadsPage extends StatefulWidget {
   const DownloadsPage({super.key});
 
@@ -61,6 +67,13 @@ class _DownloadsPageState extends State<DownloadsPage> {
         note: 'On this device',
         resumeAt: resume,
         downloadable: false,
+        // its own subtitles, and more from the subtitle sites by the title it is
+        subtitles: [
+          for (final (i, s) in d.subtitles.indexed)
+            if (s['path'] != null && File(s['path']!).existsSync())
+              sub.subtitleTrack('download-$i', 'Downloaded', s['lang'] ?? 'en', Uri.file(s['path']!).toString(), format: s['path']!.split('.').last),
+        ],
+        lookup: d.subtitleLookup,
         poster: d.poster,
         onProgress: (p, dur) => Downloads.instance.remember(d, p, dur),
       ),
@@ -100,6 +113,36 @@ class _DownloadsPageState extends State<DownloadsPage> {
         ],
       ),
     );
+  }
+
+  /// Deletes a series' downloaded chapters, after asking.
+  Future<void> _removeSeries(List<DownloadItem> chapters) async {
+    final title = seriesOf(chapters.first).title;
+    final ok = await showDialog<bool>(
+      context: context,
+      useRootNavigator: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: VyseColors.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text('Delete these chapters?', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+        content: SizedBox(
+          width: 380,
+          child: Text('The ${chapters.length} chapter${chapters.length == 1 ? '' : 's'} of $title in Downloads ${chapters.length == 1 ? 'is' : 'are'} deleted from this device.', style: TextStyle(color: VyseColors.textDim, height: 1.45)),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep them')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFFF4D4F), foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    for (final d in chapters) {
+      await Downloads.instance.remove(d);
+    }
   }
 
   Future<void> _remove(DownloadItem d) async {
@@ -147,6 +190,18 @@ class _DownloadsPageState extends State<DownloadsPage> {
           final all = Downloads.instance.items;
           final coming = all.where((d) => d.state == DownloadState.running || d.state == DownloadState.queued).length;
           final done = all.where((d) => d.state == DownloadState.done).length;
+          // a manga series is one card, where its newest chapter would be
+          final series = savedSeries();
+          final rows = <Object>[];
+          final shown = <String>{};
+          for (final d in all) {
+            if (d.kind != DownloadKind.manga) {
+              rows.add(d);
+              continue;
+            }
+            final key = series.entries.firstWhere((e) => e.value.contains(d)).key;
+            if (shown.add(key)) rows.add(series[key]!);
+          }
           return PageScrollbar(
             controller: _scroll,
             child: CustomScrollView(
@@ -171,7 +226,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                                     all.isEmpty
                                         ? 'What you download from the player shows up here'
                                         : [
-                                            if (done > 0) '$done ready to watch',
+                                            if (done > 0) '$done ready',
                                             if (coming > 0) '$coming downloading',
                                             if (all.length - done - coming > 0) '${all.length - done - coming} stopped',
                                           ].join('  ·  '),
@@ -198,27 +253,38 @@ class _DownloadsPageState extends State<DownloadsPage> {
                     child: EmptyState(
                       icon: Icons.download_outlined,
                       title: 'Nothing downloaded yet',
-                      body: "While something plays, open the player's More menu and choose Download.",
+                      body: "While something plays, open the player's More menu and choose Download. For manga, Download is on a series' page.",
                     ),
                   )
                 else
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(side, phone ? 18 : 26, right, 0),
                     sliver: SliverList.separated(
-                      itemCount: all.length,
+                      itemCount: rows.length,
                       separatorBuilder: (_, _) => const SizedBox(height: 10),
                       itemBuilder: (context, i) => Center(
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 1080),
-                          child: _DownloadCard(
-                            key: ValueKey(all[i].id),
-                            item: all[i],
-                            phone: phone,
-                            first: i == 0,
-                            onPlay: () => _play(all[i]),
-                            onReveal: () => _reveal(all[i].path, folder: all[i].isFolder),
-                            onRemove: () => _remove(all[i]),
-                          ),
+                          child: switch (rows[i]) {
+                            final DownloadItem d => _DownloadCard(
+                              key: ValueKey(d.id),
+                              item: d,
+                              phone: phone,
+                              first: i == 0,
+                              onPlay: () => _play(d),
+                              onReveal: () => _reveal(d.path, folder: d.isFolder),
+                              onRemove: () => _remove(d),
+                            ),
+                            final List<DownloadItem> chapters => _MangaSeriesCard(
+                              key: ValueKey('manga/${seriesOf(chapters.first).id}'),
+                              chapters: chapters,
+                              phone: phone,
+                              first: i == 0,
+                              onOpen: () => Navigator.of(context).push(ShellRoute(child: _MangaSavedPage(seriesId: seriesOf(chapters.first).id))),
+                              onRemove: () => _removeSeries(chapters),
+                            ),
+                            _ => const SizedBox.shrink(),
+                          },
                         ),
                       ),
                     ),
@@ -429,4 +495,185 @@ class _Action extends StatelessWidget {
       );
     },
   );
+}
+
+/// A manga series in Downloads: its cover, how many of its chapters are here and coming, and
+/// the way to them.
+class _MangaSeriesCard extends StatelessWidget {
+  const _MangaSeriesCard({super.key, required this.chapters, required this.phone, required this.onOpen, required this.onRemove, this.first = false});
+  final List<DownloadItem> chapters;
+  final bool phone;
+  final bool first;
+  final VoidCallback onOpen;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = seriesOf(chapters.first);
+    final done = chapters.where((d) => d.state == DownloadState.done).length;
+    final coming = chapters.where((d) => d.state == DownloadState.running || d.state == DownloadState.queued).toList();
+    final stopped = chapters.where((d) => d.state == DownloadState.paused || d.state == DownloadState.failed).toList();
+    final pages = chapters.fold<int>(0, (n, d) => n + d.parts), pagesDone = chapters.fold<int>(0, (n, d) => n + (d.state == DownloadState.done ? d.parts : d.partsDone));
+    final status = [
+      '${chapters.length} chapter${chapters.length == 1 ? '' : 's'}',
+      if (done > 0 && done < chapters.length) '$done ready to read' else if (done == chapters.length) 'ready to read',
+      if (coming.isNotEmpty) '${coming.length} downloading',
+      if (stopped.isNotEmpty) '${stopped.length} stopped',
+    ].join('  ·  ');
+
+    final poster = ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: phone ? 52 : 60,
+        height: phone ? 78 : 90,
+        child: m.coverNormal == null ? ColoredBox(color: VyseColors.surfaceHi, child: Icon(Icons.menu_book_rounded, color: VyseColors.textFaint, size: 22)) : NetImage(url: m.coverNormal!),
+      ),
+    );
+    final text = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(m.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: phone ? 14.5 : 16, fontWeight: FontWeight.w800, height: 1.2)),
+        const SizedBox(height: 3),
+        Text(['Manga', ?m.type].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: VyseColors.textDim)),
+        const SizedBox(height: 8),
+        if (done < chapters.length) ...[
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: pages == 0 ? (coming.isEmpty ? 0 : null) : pagesDone / pages,
+              minHeight: 5,
+              backgroundColor: VyseColors.ink.withValues(alpha: .08),
+              color: coming.isEmpty ? VyseColors.textFaint : VyseColors.accent,
+            ),
+          ),
+          const SizedBox(height: 7),
+        ],
+        Text(status, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, height: 1.35, color: VyseColors.textDim, fontWeight: FontWeight.w500)),
+      ],
+    );
+    final actions = <Widget>[
+      _Action(icon: Icons.auto_stories_rounded, label: 'Chapters', primary: true, start: first, onTap: onOpen),
+      if (coming.isNotEmpty)
+        _Action(icon: Icons.pause_rounded, label: phone ? null : 'Pause', tooltip: 'Pause them', onTap: () => [for (final d in coming) Downloads.instance.pause(d)])
+      else if (stopped.isNotEmpty)
+        _Action(icon: Icons.play_arrow_rounded, label: 'Resume', onTap: () => [for (final d in stopped) Downloads.instance.resume(d)]),
+      _Action(icon: Icons.delete_outline_rounded, tooltip: 'Delete', danger: true, onTap: onRemove),
+    ];
+    return Container(
+      padding: EdgeInsets.all(phone ? 12 : 14),
+      decoration: BoxDecoration(color: VyseColors.surface, borderRadius: BorderRadius.circular(14), border: Border.all(color: VyseColors.stroke)),
+      child: phone
+          ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [poster, const SizedBox(width: 12), Expanded(child: text)]),
+              const SizedBox(height: 10),
+              Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.end, children: actions),
+            ])
+          : Row(children: [poster, const SizedBox(width: 16), Expanded(child: text), const SizedBox(width: 16), Wrap(spacing: 8, children: actions)]),
+    );
+  }
+}
+
+/// A manga series' chapters in Downloads: read one (the reader goes on through the others that
+/// are here), or pause, resume or delete it.
+class _MangaSavedPage extends StatefulWidget {
+  const _MangaSavedPage({required this.seriesId});
+  final String seriesId;
+
+  @override
+  State<_MangaSavedPage> createState() => _MangaSavedPageState();
+}
+
+class _MangaSavedPageState extends State<_MangaSavedPage> {
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _read(List<DownloadItem> chapters, DownloadItem d) {
+    final ready = [for (final c in chapters) if (c.state == DownloadState.done) c];
+    openReader(context, manga: seriesOf(d), chapters: [for (final c in ready) chapterOf(c)], index: ready.indexOf(d));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final phone = Layout.isPhone(context);
+    final side = phone ? 16.0 : Layout.inset(context);
+    final right = pageRight(context);
+    final top = Layout.topChrome(context) + (phone ? 12 : 34);
+    return ColoredBox(
+      color: VyseColors.bg,
+      child: ListenableBuilder(
+        listenable: Downloads.instance,
+        builder: (context, _) {
+          final chapters = savedSeries()[widget.seriesId] ?? const <DownloadItem>[];
+          if (chapters.isEmpty) {
+            return Padding(
+              padding: EdgeInsets.fromLTRB(side, top, right, 0),
+              child: const Align(alignment: Alignment.topLeft, child: SectionHeader(title: 'Downloads', subtitle: 'None of its chapters are here now')),
+            );
+          }
+          final m = seriesOf(chapters.first);
+          final ready = chapters.where((d) => d.state == DownloadState.done).length;
+          return PageScrollbar(
+            controller: _scroll,
+            child: CustomScrollView(controller: _scroll, slivers: [
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(side, top, right, 18),
+                sliver: SliverToBoxAdapter(child: SectionHeader(title: m.title, subtitle: '${chapters.length} chapters in Downloads · $ready ready to read')),
+              ),
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(side, 0, right, 0),
+                sliver: SliverList.separated(
+                  itemCount: chapters.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, i) {
+                    final d = chapters[i];
+                    final c = chapterOf(d);
+                    final status = switch (d.state) {
+                      DownloadState.done => '${d.parts} pages · ${bytesLabel(d.total)}'.replaceAll(RegExp(r' · $'), ''),
+                      DownloadState.queued => 'Waiting its turn',
+                      DownloadState.running => d.parts == 0 ? 'Starting…' : '${d.partsDone} of ${d.parts} pages',
+                      DownloadState.paused => d.parts == 0 ? 'Paused' : 'Paused · ${d.partsDone} of ${d.parts} pages',
+                      DownloadState.failed => d.error ?? "It couldn't be downloaded.",
+                    };
+                    return Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 900),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(color: VyseColors.surface, borderRadius: BorderRadius.circular(12), border: Border.all(color: VyseColors.stroke)),
+                          child: Row(children: [
+                            Expanded(
+                              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                                Text([c.label, ?c.subtitle].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                                const SizedBox(height: 3),
+                                Text(status, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: d.state == DownloadState.failed ? const Color(0xFFFF9C9C) : VyseColors.textDim)),
+                              ]),
+                            ),
+                            const SizedBox(width: 12),
+                            Wrap(spacing: 8, children: [
+                              if (d.state == DownloadState.done) _Action(icon: Icons.auto_stories_rounded, label: phone ? null : 'Read', tooltip: 'Read', primary: true, start: i == 0, onTap: () => _read(chapters, d)),
+                              if (d.state == DownloadState.running || d.state == DownloadState.queued) _Action(icon: Icons.pause_rounded, tooltip: 'Pause', start: i == 0, onTap: () => Downloads.instance.pause(d)),
+                              if (d.state == DownloadState.paused) _Action(icon: Icons.play_arrow_rounded, tooltip: 'Resume', start: i == 0, onTap: () => Downloads.instance.resume(d)),
+                              if (d.state == DownloadState.failed) _Action(icon: Icons.refresh_rounded, tooltip: 'Try again', start: i == 0, onTap: () => Downloads.instance.resume(d)),
+                              _Action(icon: Icons.delete_outline_rounded, tooltip: 'Delete', danger: true, onTap: () => Downloads.instance.remove(d)),
+                            ]),
+                          ]),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              SliverToBoxAdapter(child: SizedBox(height: pageBottom(context))),
+            ]),
+          );
+        },
+      ),
+    );
+  }
 }

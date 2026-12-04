@@ -18,7 +18,7 @@ Future<void> importFromTracker(BuildContext context, TrackerId id) async {
 
 String _watchlist(TrackerId id) => switch (id) {
   TrackerId.trakt => 'watchlist',
-  TrackerId.simkl => 'plan to watch',
+  TrackerId.simkl => 'plan to watch, watching and on hold lists',
   TrackerId.anilist => 'Planning list',
 };
 
@@ -114,10 +114,12 @@ class _ImportDialogState extends State<_ImportDialog> {
                   _list,
                   (v) => _list = v,
                 ),
-              if (p.history.isNotEmpty || p.resume.isNotEmpty)
+              if (p.history.isNotEmpty || p.resume.isNotEmpty || p.watched.isNotEmpty)
                 _choice(
                   'History and Continue watching',
                   [
+                    if (p.watched.isNotEmpty)
+                      '${p.watched.length} with films or episodes watched there${p.watched.length == LibraryImport.libraryCap ? ' (the newest)' : ''}, ticked here',
                     if (p.history.isNotEmpty) '${p.history.length} watched${p.history.length == LibraryImport.historyCap ? ' (the newest)' : ''}',
                     if (p.resume.isNotEmpty) '${p.resume.length} to pick up where you left off',
                   ].join(', '),
@@ -151,7 +153,9 @@ class _ImportDialogState extends State<_ImportDialog> {
         if (p != null && !nothing)
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: VyseColors.accent, foregroundColor: VyseColors.onAccent),
-            onPressed: _busy || !(_list && p.list.isNotEmpty || _watched && (p.history.isNotEmpty || p.resume.isNotEmpty)) ? null : _import,
+            onPressed: _busy || !(_list && p.list.isNotEmpty || _watched && (p.history.isNotEmpty || p.resume.isNotEmpty || p.watched.isNotEmpty))
+                ? null
+                : _import,
             child: const Text('Import', style: TextStyle(fontWeight: FontWeight.w800)),
           ),
       ],

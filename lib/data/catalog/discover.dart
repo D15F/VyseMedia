@@ -3,8 +3,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import 'genre_mode.dart';
 import 'meta_addons.dart';
 import 'tmdb.dart';
+import 'unreleased.dart';
+
+export 'genre_mode.dart' show GenreMode;
 
 enum MediaType { all, movie, tv }
 
@@ -92,6 +96,8 @@ class DiscoverQuery {
     this.type = MediaType.all,
     this.sort = SortBy.popular,
     this.genres = const {},
+    this.genresAnd = const {},
+    this.genresNot = const {},
     this.yearFrom,
     this.yearTo,
     this.upcoming = false,
@@ -106,7 +112,13 @@ class DiscoverQuery {
 
   final MediaType type;
   final SortBy sort;
+
+  /// Genres a title has any of (OR). One genre picked is the plain "this genre".
   final Set<String> genres;
+
+  /// Genres a title must have every one of (AND), and none of (NOT).
+  final Set<String> genresAnd;
+  final Set<String> genresNot;
   final int? yearFrom;
   final int? yearTo;
   final bool upcoming;
@@ -126,6 +138,8 @@ class DiscoverQuery {
     MediaType? type,
     SortBy? sort,
     Set<String>? genres,
+    Set<String>? genresAnd,
+    Set<String>? genresNot,
     Object? yearFrom = _keep,
     Object? yearTo = _keep,
     bool? upcoming,
@@ -139,6 +153,8 @@ class DiscoverQuery {
         type: type ?? this.type,
         sort: sort ?? this.sort,
         genres: genres ?? this.genres,
+        genresAnd: genresAnd ?? this.genresAnd,
+        genresNot: genresNot ?? this.genresNot,
         yearFrom: identical(yearFrom, _keep) ? this.yearFrom : yearFrom as int?,
         yearTo: identical(yearTo, _keep) ? this.yearTo : yearTo as int?,
         upcoming: upcoming ?? this.upcoming,
@@ -156,9 +172,44 @@ class DiscoverQuery {
 
   bool get hasRating => minRating > 0 || maxRating < 10;
   bool get hasYears => yearFrom != null || yearTo != null;
+  bool get hasGenres => genres.isNotEmpty || genresAnd.isNotEmpty || genresNot.isNotEmpty;
+
+  GenreSets get _genreSets => (or: genres, and: genresAnd, not: genresNot);
+
+  GenreMode genreMode(String name) => genreModeIn(_genreSets, name);
+
+  /// [name] set to [mode] (off: it no longer narrows anything).
+  DiscoverQuery withGenre(String name, GenreMode mode) {
+    final s = withGenreMode(_genreSets, name, mode);
+    return copyWith(genres: s.or, genresAnd: s.and, genresNot: s.not);
+  }
+
+  /// A tap on [name]'s chip: off, any of, must have, not, off again.
+  DiscoverQuery cycleGenre(String name) => withGenre(name, genreMode(name).next);
+
+  /// Without the genres [type] can't filter by (TV Shows has no Horror).
+  DiscoverQuery availableGenresOnly() {
+    bool ok(String g) => switch (DiscoverGenre.byName(g)) {
+          final d? => genreAvailable(d),
+          null => false,
+        };
+    return copyWith(genres: genres.where(ok).toSet(), genresAnd: genresAnd.where(ok).toSet(), genresNot: genresNot.where(ok).toSet());
+  }
+
+  /// The genres in words: "Action or Comedy, with Drama, without Horror".
+  String get genreSummary {
+    final s = [
+      if (genres.isNotEmpty) genres.join(' or '),
+      if (genresAnd.isNotEmpty) '${genres.isEmpty ? '' : 'with '}${genresAnd.join(' and ')}',
+      if (genresNot.isNotEmpty) 'without ${genresNot.join(' or ')}',
+    ].join(', ');
+    return s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
+  }
 
   int get activeFilters =>
       genres.length +
+      genresAnd.length +
+      genresNot.length +
       (hasYears ? 1 : 0) +
       (upcoming ? 1 : 0) +
       (hasRating ? 1 : 0) +
@@ -173,15 +224,47 @@ class DiscoverQuery {
         MediaType.tv => g.tv != null,
       };
 
-  /// Which catalogues to query. A side drops out if a chosen genre doesn't exist there
-  /// (Horror has no TV id, so "Horror" under All shows films only).
+  /// Which catalogues to query. A side drops out if a must-have genre doesn't exist there, or
+  /// none of the any-ofs does (Horror has no TV id, so "Horror" under All shows films only).
   List<bool> get sides => [
         for (final tv in [false, true])
           if ((tv ? type != MediaType.movie : type != MediaType.tv) &&
               (tv || networks.isEmpty) && // networks only air series
-              genres.every((g) => DiscoverGenre.byName(g)?.idFor(tv: tv) != null))
+              genresAnd.every((g) => _on(g, tv)) &&
+              (genres.isEmpty || genres.any((g) => _on(g, tv))))
             tv,
       ];
+
+  static bool _on(String genre, bool tv) => DiscoverGenre.byName(genre)?.idFor(tv: tv) != null;
+
+  static Set<int> _ids(Set<String> genres, bool tv) => {for (final g in genres) ?DiscoverGenre.byName(g)?.idFor(tv: tv)};
+
+  /// The nots on one side, less any genre wanted there too: TV's Action & Adventure is one
+  /// genre, so asking for Action and not Adventure keeps it.
+  Set<int> _notIds(bool tv) => _ids(genresNot, tv).difference({..._ids(genresAnd, tv), ..._ids(genres, tv)});
+
+  /// The most any-of genres beside must-haves asked of TMDB a request each (see [genreAsks]).
+  static const maxGenreAsks = 6;
+
+  /// What one side asks of TMDB's `with_genres`, a request for each (their pages merged), and
+  /// whether the any-ofs are checked here on what comes back ([genresMatchOn]). TMDB reads ","
+  /// as AND and "|" as OR but can't group the two, so any-ofs beside must-haves are a request
+  /// each, with the must-haves; past [maxGenreAsks] of them only the must-haves are asked.
+  ({List<String?> asks, bool check}) genreAsks({required bool tv}) {
+    final and = _ids(genresAnd, tv);
+    var or = _ids(genres, tv);
+    // (TV shares some ids: a must-have that is also an any-of answers the any-of)
+    if (or.any(and.contains)) or = const {};
+    String? all(Set<int> ids) => ids.isEmpty ? null : ids.join(',');
+    if (or.length <= 1) return (asks: [all({...and, ...or})], check: false);
+    if (and.isEmpty) return (asks: [or.join('|')], check: false);
+    if (or.length > maxGenreAsks) return (asks: [all(and)], check: true);
+    return (asks: [for (final o in or) all({...and, o})], check: false);
+  }
+
+  /// Whether a title on one side, with TMDB's [genreIds], passes the genres.
+  bool genresMatchOn(Iterable<int> genreIds, {required bool tv}) =>
+      genresMatch(genreIds.toSet(), or: _ids(genres, tv), and: _ids(genresAnd, tv), not: _notIds(tv));
 
   int get _autoVotes => switch (sort) {
         SortBy.topRated => 300,
@@ -190,7 +273,8 @@ class DiscoverQuery {
         SortBy.popular || SortBy.mostVoted => 0,
       };
 
-  Map<String, String> params({required bool tv, required int page}) {
+  /// One request to TMDB's discover for a side: its [ask] of [genreAsks].
+  Map<String, String> params({required bool tv, required int page, int ask = 0}) {
     final dateKey = tv ? 'first_air_date' : 'primary_release_date';
     final now = DateTime.now();
     final today = '${now.year}-${_two(now.month)}-${_two(now.day)}';
@@ -198,7 +282,8 @@ class DiscoverQuery {
     String? lte = yearTo == null ? null : '$yearTo-12-31';
     if (!upcoming && (lte == null || lte.compareTo(today) > 0)) lte = today;
 
-    final ids = {for (final g in genres) DiscoverGenre.byName(g)!.idFor(tv: tv)!};
+    final withGenres = genreAsks(tv: tv).asks[ask];
+    final without = _notIds(tv);
 
     return {
       'page': '$page',
@@ -216,7 +301,8 @@ class DiscoverQuery {
       if (minRating > 0) 'vote_average.gte': minRating.toStringAsFixed(1),
       if (maxRating < 10) 'vote_average.lte': maxRating.toStringAsFixed(1),
       'vote_count.gte': '${minVotes ?? _autoVotes}',
-      if (ids.isNotEmpty) 'with_genres': ids.join(','),
+      'with_genres': ?withGenres,
+      if (without.isNotEmpty) 'without_genres': without.join(','),
       'with_original_language': ?language,
       if (providers.isNotEmpty) ...{'with_watch_providers': providers.join('|'), 'watch_region': 'US'},
       if (companies.isNotEmpty) 'with_companies': companies.join('|'),
@@ -240,6 +326,8 @@ class DiscoverQuery {
       other.type == type &&
       other.sort == sort &&
       setEquals(other.genres, genres) &&
+      setEquals(other.genresAnd, genresAnd) &&
+      setEquals(other.genresNot, genresNot) &&
       other.yearFrom == yearFrom &&
       other.yearTo == yearTo &&
       other.upcoming == upcoming &&
@@ -252,9 +340,9 @@ class DiscoverQuery {
       setEquals(other.networks, networks);
 
   @override
-  int get hashCode => Object.hash(type, sort, Object.hashAllUnordered(genres), yearFrom, yearTo, upcoming, minRating,
-      maxRating, minVotes, language, Object.hashAllUnordered(providers), Object.hashAllUnordered(companies),
-      Object.hashAllUnordered(networks));
+  int get hashCode => Object.hash(type, sort, Object.hashAllUnordered(genres), Object.hashAllUnordered(genresAnd),
+      Object.hashAllUnordered(genresNot), yearFrom, yearTo, upcoming, minRating, maxRating, minVotes, language,
+      Object.hashAllUnordered(providers), Object.hashAllUnordered(companies), Object.hashAllUnordered(networks));
 }
 
 String _two(int n) => n.toString().padLeft(2, '0');
@@ -265,27 +353,47 @@ Future<DiscoverResult> fetchDiscover(DiscoverQuery q, int page) async {
   final sides = q.sides;
   if (sides.isEmpty) return (items: <Media>[], total: 0, pages: 0);
 
-  final responses = await Future.wait(sides.map((tv) async {
+  // a request for each side, and on a side for each way its genres are asked (genreAsks)
+  final check = {for (final tv in sides) tv: q.genreAsks(tv: tv).check};
+  final asks = [
+    for (final tv in sides)
+      for (var i = 0; i < q.genreAsks(tv: tv).asks.length; i++) (tv: tv, ask: i),
+  ];
+  final responses = await Future.wait(asks.map((a) async {
     try {
-      return (tv: tv, json: await Tmdb.get('/discover/${tv ? 'tv' : 'movie'}', q.params(tv: tv, page: page)));
+      return (tv: a.tv, json: await Tmdb.get('/discover/${a.tv ? 'tv' : 'movie'}', q.params(tv: a.tv, page: page, ask: a.ask)));
     } catch (_) {
       // One catalogue running out of pages before the other is normal; a real failure on page 1 isn't.
       if (page == 1) rethrow;
-      return (tv: tv, json: const <String, dynamic>{});
+      return (tv: a.tv, json: const <String, dynamic>{});
     }
   }));
 
   final items = <Media>[];
-  var total = 0, pages = 0;
+  final seen = <String>{};
+  final totals = <bool, int>{};
+  var pages = 0;
   for (final r in responses) {
-    items.addAll(((r.json['results'] as List?) ?? const [])
-        .cast<Map<String, dynamic>>()
-        .map((m) => Media.fromJson(m, tv: r.tv)));
-    total += (r.json['total_results'] as num?)?.toInt() ?? 0;
+    final results = ((r.json['results'] as List?) ?? const []).cast<Map<String, dynamic>>();
+    var kept = 0;
+    for (final m in results) {
+      if (check[r.tv]! && !q.genresMatchOn(((m['genre_ids'] as List?) ?? const []).whereType<num>().map((n) => n.toInt()), tv: r.tv)) continue;
+      kept++;
+      final media = Media.fromJson(m, tv: r.tv);
+      if (seen.add(media.key)) items.add(media);
+    }
+    var count = (r.json['total_results'] as num?)?.toInt() ?? 0;
+    // (checked here: about as many of the rest pass as of this page)
+    if (check[r.tv]! && results.isNotEmpty) count = count * kept ~/ results.length;
+    // (a side asked several ways counts its biggest answer: the titles in two are not known)
+    totals[r.tv] = math.max(totals[r.tv] ?? 0, count);
     pages = math.max(pages, (r.json['total_pages'] as num?)?.toInt() ?? 0);
   }
-  if (sides.length > 1) items.sort(q.compare);
-  return (items: items, total: total, pages: pages);
+  final total = totals.values.fold(0, (a, b) => a + b);
+  if (responses.length > 1) items.sort(q.compare);
+  // (titles not out yet: left out as Settings > Appearance > Unreleased titles says, unless
+  // Upcoming is what was asked for)
+  return (items: q.upcoming ? items : Unreleased.browsing(items), total: total, pages: pages);
 }
 
 /// Holds the live query and the accumulated, de-duplicated results with infinite paging: from
@@ -372,9 +480,10 @@ class DiscoverController extends ChangeNotifier {
           generation++;
         }
         var added = 0;
+        final shown = Unreleased.browsing(got).toSet();
         for (final m in got) {
           if (_seen.add(m.key)) {
-            items.add(m);
+            if (shown.contains(m)) items.add(m);
             added++;
           }
         }

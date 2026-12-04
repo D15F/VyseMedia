@@ -12,6 +12,7 @@ import '../../widgets/common.dart';
 import '../../widgets/media_rows.dart';
 import '../../widgets/music_widgets.dart';
 import '../../widgets/section_chrome.dart';
+import 'music_detail_pages.dart' show playSongs, playTracks;
 import 'music_ui.dart';
 
 // ───────────────────────── opening pages ─────────────────────────
@@ -56,15 +57,15 @@ class _YtArtistPageState extends State<YtArtistPage> {
   bool _about = false;
   String _releases = 'all';
 
-  Future<void> _shuffle(YtArtist a) async {
-    final id = a.allSongsId;
-    if (id != null) {
-      final p = await YtMusic.instance.playlist(id, limit: 200);
-      await MusicPlayer.instance.playQueue(ytTracks(p.tracks), shuffled: true);
-    } else {
-      await MusicPlayer.instance.playQueue(ytTracks(a.songs), shuffled: true);
-    }
-  }
+  Future<void> _shuffle(YtArtist a) => playSongs(() async {
+        final id = a.allSongsId;
+        if (id != null) {
+          final p = await YtMusic.instance.playlist(id, limit: 200);
+          await MusicPlayer.instance.playQueue(ytTracks(p.tracks), shuffled: true);
+        } else {
+          await MusicPlayer.instance.playQueue(ytTracks(a.songs), shuffled: true);
+        }
+      });
 
   @override
   Widget build(BuildContext context) => FutureBuilder<YtArtist>(
@@ -87,9 +88,9 @@ class _YtArtistPageState extends State<YtArtistPage> {
               actions: a == null
                   ? const []
                   : [
-                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => MusicPlayer.instance.playQueue(ytTracks(a.songs))),
+                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => playTracks(ytTracks(a.songs))),
                       PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: () => _shuffle(a)),
-                      if (a.songs.isNotEmpty) PillButton(icon: Icons.sensors_rounded, label: 'Radio', onTap: () => MusicPlayer.instance.startRadio(ytTrack(a.songs.first))),
+                      if (a.songs.isNotEmpty) PillButton(icon: Icons.sensors_rounded, label: 'Radio', onTap: () => playSongs(() => MusicPlayer.instance.startRadio(ytTrack(a.songs.first)))),
                       ListenableBuilder(
                         listenable: MusicLibrary.changes,
                         builder: (context, _) {
@@ -292,8 +293,8 @@ class _YtAlbumPageState extends State<YtAlbumPage> {
               actions: a == null
                   ? const []
                   : [
-                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => MusicPlayer.instance.playQueue(tracks)),
-                      PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: () => MusicPlayer.instance.playQueue(tracks, shuffled: true)),
+                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => playTracks(tracks)),
+                      PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: () => playTracks(tracks, shuffled: true)),
                       ListenableBuilder(
                         listenable: MusicLibrary.changes,
                         builder: (context, _) {
@@ -398,8 +399,8 @@ class _YtPlaylistPageState extends State<YtPlaylistPage> {
               actions: p == null
                   ? const []
                   : [
-                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => MusicPlayer.instance.playQueue(tracks)),
-                      PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: () => MusicPlayer.instance.playQueue(tracks, shuffled: true)),
+                      PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: () => playTracks(tracks)),
+                      PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: () => playTracks(tracks, shuffled: true)),
                       if (!widget.id.startsWith('RD'))
                         ListenableBuilder(
                           listenable: MusicLibrary.changes,
@@ -566,8 +567,8 @@ class _MyPlaylistPageState extends State<MyPlaylistPage> {
                   Text(p.description, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: VyseColors.textDim)),
               ],
               actions: [
-                PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: p.tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(p.tracks)),
-                PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: p.tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(p.tracks, shuffled: true)),
+                PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: p.tracks.isEmpty ? null : () => playTracks(p.tracks)),
+                PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: p.tracks.isEmpty ? null : () => playTracks(p.tracks, shuffled: true)),
                 if (mine) ...[
                   RoundAction(icon: Icons.edit_rounded, tooltip: 'Edit', onTap: () => showPlaylistEditor(context, existing: p)),
                   RoundAction(icon: Icons.delete_outline_rounded, tooltip: 'Delete', onTap: () => _delete(p)),
@@ -688,8 +689,8 @@ class _LikedSongsPageState extends State<LikedSongsPage> {
                 MetaLine(parts: [(songCount(tracks.length), null), if (secs > 0) (totalTime(secs), null)]),
               ],
               actions: [
-                PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(tracks)),
-                PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(tracks, shuffled: true)),
+                PillButton(primary: true, icon: Icons.play_arrow_rounded, label: 'Play', onTap: tracks.isEmpty ? null : () => playTracks(tracks)),
+                PillButton(icon: Icons.shuffle_rounded, label: 'Shuffle', onTap: tracks.isEmpty ? null : () => playTracks(tracks, shuffled: true)),
                 if (widget.others != null)
                   RoundAction(
                     icon: Icons.copy_all_rounded,
@@ -877,7 +878,7 @@ class _MyPlaylistTile extends StatelessWidget {
     title: p.name,
     subtitle: '${songCount(p.tracks.length)}${p.public ? '' : '  ·  Private'}',
     onTap: () => openMyPlaylist(context, p.id),
-    onPlay: p.tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(p.tracks),
+    onPlay: p.tracks.isEmpty ? null : () => playTracks(p.tracks),
   );
 }
 
@@ -891,7 +892,7 @@ class _LikedTile extends StatelessWidget {
     title: 'Liked songs',
     subtitle: songCount(count),
     onTap: () => openLikedSongs(context),
-    onPlay: count == 0 ? null : () => MusicPlayer.instance.playQueue([for (final l in MusicLibrary.likes) l.track]),
+    onPlay: count == 0 ? null : () => playTracks([for (final l in MusicLibrary.likes) l.track]),
   );
 }
 
@@ -944,7 +945,7 @@ class MyPlaylistCard extends StatelessWidget {
     title: p.name,
     subtitle: songCount(p.tracks.length),
     onTap: () => other ? openOthersPlaylist(context, p) : openMyPlaylist(context, p.id),
-    onPlay: p.tracks.isEmpty ? null : () => MusicPlayer.instance.playQueue(p.tracks),
+    onPlay: p.tracks.isEmpty ? null : () => playTracks(p.tracks),
   );
 }
 
@@ -959,7 +960,7 @@ class LikedSongsCard extends StatelessWidget {
     title: owner == null ? 'Liked songs' : 'Their liked songs',
     subtitle: songCount(likes.length),
     onTap: () => openLikedSongs(context, of: owner == null ? null : likes, owner: owner),
-    onPlay: likes.isEmpty ? null : () => MusicPlayer.instance.playQueue([for (final l in likes) l.track]),
+    onPlay: likes.isEmpty ? null : () => playTracks([for (final l in likes) l.track]),
   );
 }
 

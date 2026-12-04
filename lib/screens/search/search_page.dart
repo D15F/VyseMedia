@@ -4,6 +4,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/baked_gradient.dart';
+import '../../core/format.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
@@ -12,6 +13,7 @@ import '../../core/tv_theme.dart';
 import '../../dpad/dpad_root.dart' show backBindings;
 import '../../dpad/dpad_traversal.dart';
 import '../../dpad/input_mode_tracker.dart';
+import '../../data/catalog/discover.dart';
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/sources/addons.dart';
@@ -19,7 +21,7 @@ import '../../widgets/common.dart';
 import '../../widgets/voice_search.dart';
 import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
-import '../../widgets/section_chrome.dart' show NetImage;
+import '../../widgets/section_chrome.dart' show NetImage, FilterChipPill, GenreChip, GenreLegend;
 import '../../widgets/m3.dart';
 import '../../widgets/tv.dart';
 import '../../data/trackers/tracker_hub.dart';
@@ -705,6 +707,7 @@ class _IdleState extends State<_Idle> {
           itemBuilder: (_, m, _) => LandscapeCard(media: m),
         ),
         const GenreGrid(),
+        const _GenreMix(),
       ] else if (_from == null)
         const NoMetadata(compact: true)
       else ...[
@@ -723,10 +726,16 @@ class _IdleState extends State<_Idle> {
 }
 
 class _ChipSection extends StatelessWidget {
-  const _ChipSection({required this.title, required this.icon, required this.children});
+  const _ChipSection({required this.title, required this.icon, required this.children, this.trailing, this.lead});
   final String title;
   final IconData icon;
   final List<Widget> children;
+
+  /// At the end of the heading (a Clear link).
+  final Widget? trailing;
+
+  /// Between the heading and the chips.
+  final Widget? lead;
 
   @override
   Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -737,11 +746,137 @@ class _ChipSection extends StatelessWidget {
               style: tvLook
                   ? Theme.of(context).textTheme.titleSmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)
                   : TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: VyseColors.textDim)),
+          if (trailing != null) ...[const Spacer(), trailing!],
         ]),
         SizedBox(height: tvLook ? 14 : 10),
+        if (lead != null) ...[lead!, SizedBox(height: tvLook ? 14 : 10)],
         // (the TV look: room for a chip to grow under focus)
         Wrap(spacing: tvLook ? 12 : 8, runSpacing: tvLook ? 12 : 8, children: children),
       ]);
+}
+
+/// Genres mixed three ways (any of, must have, not), under "Explore genres": the titles that
+/// match come up in a row below as the chips change, and All opens them in Discover.
+class _GenreMix extends StatefulWidget {
+  const _GenreMix();
+
+  @override
+  State<_GenreMix> createState() => _GenreMixState();
+}
+
+class _GenreMixState extends State<_GenreMix> {
+  DiscoverQuery _q = const DiscoverQuery();
+
+  /// What the row shows: the chips as they were a moment ago (null: no genre picked).
+  DiscoverQuery? _shown;
+
+  /// How many TMDB has for what the row shows, and how many came in its first page.
+  ({DiscoverQuery q, int total, int found})? _count;
+  Timer? _wait;
+
+  @override
+  void dispose() {
+    _wait?.cancel();
+    super.dispose();
+  }
+
+  void _set(DiscoverQuery q) {
+    setState(() => _q = q);
+    // (a few taps in a row ask once, for where they end)
+    _wait?.cancel();
+    _wait = Timer(const Duration(milliseconds: 400), () {
+      if (mounted) setState(() => _shown = q.hasGenres ? q : null);
+    });
+  }
+
+  Future<List<Media>> _load(DiscoverQuery q) async {
+    final r = await fetchDiscover(q, 1);
+    final found = [for (final m in r.items) if (m.posterPath != null) m];
+    if (mounted) setState(() => _count = (q: q, total: r.total, found: found.length));
+    return found;
+  }
+
+  void _seeAll(DiscoverQuery q) => openDiscover(
+        context,
+        title: 'Mixed genres',
+        subtitle: switch (q.type) {
+          MediaType.movie => 'Movies',
+          MediaType.tv => 'TV shows',
+          MediaType.all => 'Movies and TV shows',
+        },
+        query: q,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final ff = Layout.of(context);
+    final phone = ff == FormFactor.phone;
+    final inset = Layout.inset(context);
+    final right = phone ? 16.0 : 40.0;
+    final tv = tvLook;
+    final posterW = tv ? 124.0 : switch (ff) {
+      FormFactor.phone => 112.0,
+      FormFactor.tablet => 132.0,
+      FormFactor.desktop => (MediaQuery.sizeOf(context).width * .1).clamp(140.0, 184.0),
+    };
+    final q = _q, shown = _shown;
+    final count = _count != null && _count!.q == shown ? _count : null;
+
+    Widget link(String label, VoidCallback onTap) => Pressable(
+          onTap: onTap,
+          builder: (context, hovered, _) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            child: Text(label, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: hovered ? VyseColors.text : VyseColors.accent)),
+          ),
+        );
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(inset, 0, right, shown == null ? 30 : 18),
+        child: _ChipSection(
+          title: 'Mix genres',
+          icon: Icons.tune_rounded,
+          trailing: q == const DiscoverQuery() ? null : link('Clear', () => _set(const DiscoverQuery())),
+          lead: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final (t, label) in const [(MediaType.all, 'All'), (MediaType.movie, 'Movies'), (MediaType.tv, 'TV Shows')])
+                FilterChipPill(label: label, selected: q.type == t, onTap: () => _set(q.copyWith(type: t).availableGenresOnly())),
+            ]),
+            SizedBox(height: tv ? 14 : 10),
+            const GenreLegend(),
+          ]),
+          children: [
+            for (final g in discoverGenres)
+              if (q.genreAvailable(g)) GenreChip(label: g.name, mode: q.genreMode(g.name), onTap: () => _set(q.cycleGenre(g.name))),
+          ],
+        ),
+      ),
+      if (shown != null)
+        Shelf<Media>(
+          key: ValueKey(shown),
+          title: shown.genreSummary,
+          titleWidget: Row(children: [
+            Expanded(
+              child: Row(children: [
+                Flexible(child: Text(shown.genreSummary, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                if (count != null && count.total > 0)
+                  Text('  ·  ${fmtThousands(count.total)} titles', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: VyseColors.textFaint)),
+              ]),
+            ),
+            link('All', () => _seeAll(shown)),
+          ]),
+          load: () => _load(shown),
+          itemWidth: posterW,
+          itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context) : 38),
+          itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/mix/${m.key}'),
+        ),
+      if (count != null && count.found == 0)
+        Padding(
+          padding: EdgeInsets.fromLTRB(inset, 0, right, 30),
+          child: Text('Nothing has all of these. Try fewer must-haves or exclusions.', style: TextStyle(fontSize: 13, color: VyseColors.textDim)),
+        ),
+    ]);
+  }
 }
 
 class _SuggestionChip extends StatelessWidget {

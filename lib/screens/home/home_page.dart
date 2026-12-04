@@ -9,6 +9,7 @@ import '../../core/layout.dart';
 import '../../core/logs/perf.dart';
 import '../../core/theme.dart';
 import '../../core/tv_theme.dart';
+import '../../data/app_settings.dart';
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/sources/addons.dart';
@@ -103,6 +104,14 @@ class _HomePageState extends State<HomePage> {
     _armIdle();
   }
 
+  /// Settings > Appearance > Unreleased titles changed: the hero and the rows are asked for again
+  /// (from what HomeFeed keeps), so what they leave out follows it.
+  void _onUnreleased() {
+    if (!mounted) return;
+    if (afterBuild(_onUnreleased)) return;
+    setState(() => _hero = _loadHero());
+  }
+
   @override
   void initState() {
     super.initState();
@@ -110,11 +119,13 @@ class _HomePageState extends State<HomePage> {
     _shownAddons = _addonsShown;
     Addons.list.addListener(_onAddons);
     HomeLook.changes.addListener(_onLook);
+    AppSettings.unreleased.addListener(_onUnreleased);
     _armIdle();
   }
 
   @override
   void dispose() {
+    AppSettings.unreleased.removeListener(_onUnreleased);
     HomeLook.changes.removeListener(_onLook);
     Addons.list.removeListener(_onAddons);
     _idle?.cancel();
@@ -346,13 +357,15 @@ class _HomePageState extends State<HomePage> {
     // only those near the screen are built, and so fetch their titles and decode their pictures:
     // with five addons Home is some sixteen screens of rows. In the spotlight they are out of
     // sight: out of a pointer's and a D-pad's reach too. ([key]: the row keeps its state while
-    // it is built, wherever it moves to.)
+    // it is built, wherever it moves to; made afresh when Unreleased titles changes, so it asks
+    // for its titles again.)
+    final unreleased = ValueKey('unreleased/${AppSettings.unreleased.value}');
     Widget row(Key key, Widget child) => IgnorePointer(
       key: key,
       ignoring: _immersive,
       child: ExcludeFocus(
         excluding: _immersive,
-        child: _FadeAway(hidden: _immersive, child: child),
+        child: _FadeAway(hidden: _immersive, child: KeyedSubtree(key: unreleased, child: child)),
       ),
     );
 

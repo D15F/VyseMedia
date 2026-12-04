@@ -7,6 +7,7 @@ import '../net.dart' show decodeJsonBytes;
 import '../sources/addons.dart' show Addons;
 import 'meta_addons.dart';
 import 'tmdb_key.dart';
+import 'unreleased.dart';
 
 const _imageBase = 'https://image.tmdb.org/t/p';
 
@@ -303,22 +304,24 @@ class HomeFeed {
     return f;
   }
 
-  Future<List<Media>> hero() => _memo('hero', () => Tmdb.list('/trending/all/week'));
-  Future<List<Media>> topMoviesToday() => _memo('topMovies', () => Tmdb.list('/trending/movie/day', tv: false));
+  // (the rows' titles not out yet are left out as they are asked for, as Settings > Appearance >
+  // Unreleased titles says at the time: unreleased.dart. Coming soon is what lists them.)
+  Future<List<Media>> hero() => _memo('hero', () => Tmdb.list('/trending/all/week')).then(Unreleased.browsing);
+  Future<List<Media>> topMoviesToday() => _memo('topMovies', () => Tmdb.list('/trending/movie/day', tv: false)).then(Unreleased.browsing);
   Future<List<WatchProvider>> providers() => _memo('providers', Tmdb.providers);
-  Future<List<Media>> popularTv() => _memo('popularTv', () => Tmdb.list('/tv/popular', tv: true));
-  Future<List<Media>> nowPlaying() => _memo('nowPlaying', () => Tmdb.list('/movie/now_playing', tv: false));
-  Future<List<Media>> topTvToday() => _memo('topTv', () => Tmdb.list('/trending/tv/day', tv: true));
+  Future<List<Media>> popularTv() => _memo('popularTv', () => Tmdb.list('/tv/popular', tv: true)).then(Unreleased.browsing);
+  Future<List<Media>> nowPlaying() => _memo('nowPlaying', () => Tmdb.list('/movie/now_playing', tv: false)).then(Unreleased.browsing);
+  Future<List<Media>> topTvToday() => _memo('topTv', () => Tmdb.list('/trending/tv/day', tv: true)).then(Unreleased.browsing);
   Future<List<Media>> anime() => _memo('anime', () => Tmdb.list('/discover/tv', tv: true, query: {
         'with_genres': '16',
         'with_original_language': 'ja',
         'sort_by': 'popularity.desc',
-      }));
-  Future<List<Media>> topRated() => _memo('topRated', () => Tmdb.list('/movie/top_rated', tv: false));
+      })).then(Unreleased.browsing);
+  Future<List<Media>> topRated() => _memo('topRated', () => Tmdb.list('/movie/top_rated', tv: false)).then(Unreleased.browsing);
   Future<List<Media>> upcoming() => _memo('upcoming', () => Tmdb.list('/movie/upcoming', tv: false));
-  Future<List<Media>> trendingToday() => _memo('trendingToday', () => Tmdb.list('/trending/all/day'));
+  Future<List<Media>> trendingToday() => _memo('trendingToday', () => Tmdb.list('/trending/all/day')).then(Unreleased.browsing);
   Future<List<Media>> searchMedia(String q, {required bool tv}) =>
-      _memo('search/${tv ? 'tv' : 'movie'}/${q.toLowerCase()}', () => Tmdb.search(q, tv: tv));
+      _memo('search/${tv ? 'tv' : 'movie'}/${q.toLowerCase()}', () => Tmdb.search(q, tv: tv)).then(Unreleased.searching);
   Future<List<Person>> searchPeople(String q) =>
       _memo('search/person/${q.toLowerCase()}', () => Tmdb.searchPeople(q));
 
@@ -349,7 +352,7 @@ class HomeFeed {
   Future<MediaDetails> details(Media m) => m.isAddon ? MetaAddons.details(m) : _memo('details/${m.key}', () => Tmdb.details(m));
 
   Future<List<Media>> because(Media m) => m.anime || m.isAddon ? Future.value(const []) : _memo(
-      'rec${m.isTv}${m.id}', () => Tmdb.list('/${m.isTv ? 'tv' : 'movie'}/${m.id}/recommendations', tv: m.isTv));
+      'rec${m.isTv}${m.id}', () => Tmdb.list('/${m.isTv ? 'tv' : 'movie'}/${m.id}/recommendations', tv: m.isTv)).then(Unreleased.browsing);
 
   final _phoneArt = <String, Future<String?>>{};
 
@@ -377,7 +380,7 @@ class HomeFeed {
   Future<List<Media>> genre(int id) => _memo('genre$id', () => Tmdb.list('/discover/movie', tv: false, query: {
         'with_genres': '$id',
         'sort_by': 'popularity.desc',
-      }));
+      })).then(Unreleased.browsing);
 
   void warmUp() {
     // (TMDB turned off in Settings > Addons: Home is made from your addons)
@@ -479,6 +482,7 @@ class MediaDetails {
     this.videos = const [],
     this.recommendations = const [],
     this.parts = const [],
+    this.collection,
   });
 
   final Media media;
@@ -509,6 +513,9 @@ class MediaDetails {
   /// A collection's films (from a metadata addon such as TMDB Collections), each a title of its
   /// own. Empty for a film or a show.
   final List<Media> parts;
+
+  /// The film series a TMDB film is part of (its `belongs_to_collection`), for its Franchise row.
+  final ({int id, String name})? collection;
 
   Video? get trailer => videos.firstOrNull;
 
@@ -596,6 +603,10 @@ class MediaDetails {
       seasons: maps(j['seasons']).where((s) => (s['season_number'] as int? ?? 0) > 0).map(Season.fromJson).toList(),
       videos: videos.take(12).toList(),
       recommendations: recs,
+      collection: switch (obj(j['belongs_to_collection'])) {
+        {'id': final int id} && final c when !tv => (id: id, name: '${c['name'] ?? ''}'),
+        _ => null,
+      },
     );
   }
 }

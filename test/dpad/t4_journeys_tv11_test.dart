@@ -216,7 +216,7 @@ void main() {
 
     testWidgets('memory, what loads before playing, uploading and your trackers, all with a remote; the engine and magnet links take them', (t) async {
       await t.runAsync(() => TvDetectionService.getInstance(forceTv: OnScreens.current == Screens.tv));
-      await openSettings(t, 'Playback');
+      await openSettings(t, 'Playback', part: 'Torrents');
       await Bed.dpadMode(t);
       final memory = Torrents.memoryChoices;
       String size(int mb) => mb >= 1024 ? '${mb ~/ 1024} GB' : '$mb MB';

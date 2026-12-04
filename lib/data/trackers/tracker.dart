@@ -33,6 +33,7 @@ class TrackerState {
     this.lastSync,
     this.note,
     this.expiresSoon = false,
+    this.problem,
   });
 
   final bool configured; // VyseTV has a client id for it
@@ -45,6 +46,11 @@ class TrackerState {
   final String? note; // e.g. "unavailable, will retry"
   final bool expiresSoon; // AniList: the year-long sign-in ends within two weeks
 
+  /// The last update that didn't get there, and why ("Trakt refused it (HTTP 422)"), until one
+  /// does. Shown whether or not anything is waiting, so a service that turns everything away
+  /// doesn't look as if it were working.
+  final String? problem;
+
   TrackerState copyWith({
     bool? configured,
     bool? connected,
@@ -56,6 +62,8 @@ class TrackerState {
     String? note,
     bool clearNote = false,
     bool? expiresSoon,
+    String? problem,
+    bool clearProblem = false,
   }) => TrackerState(
     configured: configured ?? this.configured,
     connected: connected ?? this.connected,
@@ -66,6 +74,7 @@ class TrackerState {
     lastSync: lastSync ?? this.lastSync,
     note: clearNote ? null : (note ?? this.note),
     expiresSoon: expiresSoon ?? this.expiresSoon,
+    problem: clearProblem ? null : (problem ?? this.problem),
   );
 }
 

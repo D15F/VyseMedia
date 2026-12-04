@@ -15,6 +15,7 @@ import '../../widgets/media_rows.dart';
 import '../../widgets/music_widgets.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
+import 'music_detail_pages.dart' show playSongs, playTracks;
 import 'music_pages.dart';
 
 // ───────────────────────── page frame ─────────────────────────
@@ -631,25 +632,27 @@ double musicTileW(BuildContext context) => switch (Layout.of(context)) {
 Future<void> playYtItem(BuildContext context, YtItem i, {bool shuffled = false}) async {
   final p = MusicPlayer.instance;
   try {
-    switch (i.kind) {
-      case YtKind.song || YtKind.video:
-        await p.playQueue([ytTrack(i)]);
-      case YtKind.album:
-        final a = await YtMusic.instance.album(i.id);
-        await p.playQueue(ytTracks(a.tracks), shuffled: shuffled);
-      case YtKind.playlist:
-        if (i.id.startsWith('RD')) {
-          await p.playWatchPlaylist(i.id);
-        } else {
-          final pl = await YtMusic.instance.playlist(i.id, limit: 200);
-          await p.playQueue(ytTracks(pl.tracks), shuffled: shuffled);
-        }
-      case YtKind.artist:
-        final a = await YtMusic.instance.artist(i.id);
-        await p.playQueue(ytTracks(a.songs), shuffled: shuffled);
-      case YtKind.unknown:
-        break;
-    }
+    await playSongs(() async {
+      switch (i.kind) {
+        case YtKind.song || YtKind.video:
+          await p.playQueue([ytTrack(i)]);
+        case YtKind.album:
+          final a = await YtMusic.instance.album(i.id);
+          await p.playQueue(ytTracks(a.tracks), shuffled: shuffled);
+        case YtKind.playlist:
+          if (i.id.startsWith('RD')) {
+            await p.playWatchPlaylist(i.id);
+          } else {
+            final pl = await YtMusic.instance.playlist(i.id, limit: 200);
+            await p.playQueue(ytTracks(pl.tracks), shuffled: shuffled);
+          }
+        case YtKind.artist:
+          final a = await YtMusic.instance.artist(i.id);
+          await p.playQueue(ytTracks(a.songs), shuffled: shuffled);
+        case YtKind.unknown:
+          break;
+      }
+    });
   } catch (_) {
     if (context.mounted) showToast(context, const Text("Couldn't load that right now"), icon: Icons.wifi_off_rounded);
   }
@@ -661,7 +664,7 @@ void openYtItem(BuildContext context, YtItem i, {List<YtItem>? queue}) {
     case YtKind.song || YtKind.video:
       final list = queue?.where((x) => x.playable).toList() ?? [i];
       final at = list.indexWhere((x) => x.id == i.id);
-      MusicPlayer.instance.playQueue(ytTracks(list), start: at < 0 ? 0 : at);
+      playTracks(ytTracks(list), start: at < 0 ? 0 : at);
     case YtKind.album:
       openYtAlbum(context, i.id, title: i.title, art: i.thumb);
     case YtKind.playlist:

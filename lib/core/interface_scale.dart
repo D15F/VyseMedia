@@ -23,6 +23,15 @@ class InterfaceScale extends StatelessWidget {
   /// The scale in use (1 at 100%), for what measures in the real screen's points.
   static double get factor => AppSettings.uiScale.value / 100;
 
+  /// A point in the window (a pointer's place, a control's localToGlobal) where it is in the
+  /// app's own space, where menus and the like are laid out: the window's at 100%. (The app is
+  /// drawn scaled from the top left corner, so it is the window's divided by the scale: a menu
+  /// placed at the window's point opened away from what was pressed at any other size.)
+  static Offset inApp(Offset window) {
+    final s = factor.clamp(.5, 2.0);
+    return s == 1 ? window : window / s;
+  }
+
   /// One size bigger ([dir] 1) or smaller (-1).
   static void step(int dir) {
     final now = AppSettings.uiScale.value;

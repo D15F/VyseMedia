@@ -8,6 +8,7 @@ import '../../dpad/dpad_extras.dart';
 import '../../dpad/dpad_root.dart' show DpadReturnObserver;
 import '../../widgets/common.dart';
 import 'party_widgets.dart';
+import '../../core/interface_scale.dart' show InterfaceScale;
 
 // The chat both lounges and room chat use: messages grouped by who wrote them, replies with what
 // they answer above them, replies to you highlighted, and the box to write in with what you're
@@ -64,7 +65,7 @@ Future<String?> showChatMenu(BuildContext context, Offset at, List<(String, Stri
   context: context,
   color: VyseColors.surfaceHi,
   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-  position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+  position: RelativeRect.fromLTRB(InterfaceScale.inApp(at).dx, InterfaceScale.inApp(at).dy, InterfaceScale.inApp(at).dx, InterfaceScale.inApp(at).dy),
   items: [
     for (final (value, label, danger) in items)
       PopupMenuItem(

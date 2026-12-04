@@ -215,17 +215,19 @@ void main() {
   });
 
   testWidgets('Settings on a TV: Playback has the Player engine, Media3 first; Subtitles leaves out what only mpv draws', (t) async {
-    await openSettings(t, 'Playback');
+    await openSettings(t, 'Playback', part: 'Player');
     expect(find.text('Player engine'), findsOneWidget);
     expect(find.textContaining("Media3 is Android's own player"), findsOneWidget);
     await Bed.picture(t, 'engine/settings_playback');
     // picking mpv saves it; the words under the row follow
-    await t.ensureVisible(find.widgetWithText(Pressable, 'mpv').first);
-    await t.tap(find.widgetWithText(Pressable, 'mpv').first);
+    // (with the remote: the part is taller than the TV's screen)
+    await Bed.focus(t, find.widgetWithText(Pressable, 'mpv').first);
+    await Bed.ok(t);
     await Bed.settle(t, rounds: 2);
     expect(AppSettings.playerEngine.value, PlayerEngine.mpv);
     expect(find.textContaining('mpv has upscaling'), findsOneWidget);
-    await t.tap(find.widgetWithText(Pressable, 'Media3').first);
+    await Bed.focus(t, find.widgetWithText(Pressable, 'Media3').first);
+    await Bed.ok(t);
     await Bed.settle(t, rounds: 2);
     expect(PlayerEngine.isMedia3, isTrue);
   }, variant: tv);
@@ -234,7 +236,7 @@ void main() {
   // decoders can't play: a choice under the engine while Media3 is it)
   testWidgets('Settings > Playback on a TV: Video decoding under the engine, Automatic first; the remote moves along it and OK picks', (t) async {
     addTearDown(() => AppSettings.videoDecoding.set('auto'));
-    await openSettings(t, 'Playback');
+    await openSettings(t, 'Playback', part: 'Player');
     expect(find.text('Video decoding'), findsOneWidget);
     expect(find.textContaining("FFmpeg in the app for a video they can't play, up to 1080p"), findsOneWidget);
     await Bed.focus(t, find.widgetWithText(Pressable, 'Automatic').first);

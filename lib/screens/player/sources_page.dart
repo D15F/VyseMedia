@@ -19,6 +19,7 @@ import '../../data/sources/debrid/debrid.dart' show Debrid;
 import '../../data/anime/anilist.dart';
 import '../../data/anime/anime_sources.dart' show AnimeTarget;
 import '../../data/sources/badges.dart';
+import '../../data/sources/last_source.dart';
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/playback/watch_progress.dart';
@@ -39,13 +40,16 @@ import '../party/rooms_view.dart' show openRoom;
 import 'player_episodes.dart' show EpisodeStore;
 import 'player_page.dart';
 import '../profile/profile_page.dart';
+import '../../core/interface_scale.dart' show InterfaceScale;
 
 /// Streaming mode off: before a film or an episode plays, its sources from your Stremio addons,
 /// to pick one. Each source reads as its addon wrote it (the way Stremio shows them),
 /// with badges from your badge template under it. Anime come through here too (by Kitsu id).
 /// [notice]: a line said over it as it opens (why it opened instead of the player).
-Future<void> openSources(BuildContext context, Media media, {PlayerEpisode? episode, int? runtime, AnimeTarget? anime, String? notice}) =>
-    Navigator.of(context, rootNavigator: true).push(_fade(SourcesPage(media: media, episode: episode, runtime: runtime, anime: anime, notice: notice), name: SourcesPage.route));
+/// [again]: the source it was last played from (picking it up from Continue watching), played
+/// again as soon as its addon answers with it; when it doesn't, the page says so.
+Future<void> openSources(BuildContext context, Media media, {PlayerEpisode? episode, int? runtime, AnimeTarget? anime, String? notice, LastSource? again}) =>
+    Navigator.of(context, rootNavigator: true).push(_fade(SourcesPage(media: media, episode: episode, runtime: runtime, anime: anime, notice: notice, again: again), name: SourcesPage.route));
 
 PageRouteBuilder<void> _fade(Widget page, {String? name}) => PageRouteBuilder(
   settings: RouteSettings(name: name),
@@ -123,8 +127,11 @@ class _Info {
 }
 
 class SourcesPage extends StatefulWidget {
-  const SourcesPage({super.key, required this.media, this.episode, this.runtime, this.anime, this.overlay = false, this.playing, this.onPick, this.onClose, this.notice});
+  const SourcesPage({super.key, required this.media, this.episode, this.runtime, this.anime, this.overlay = false, this.playing, this.onPick, this.onClose, this.notice, this.again});
   final Media media;
+
+  /// The source it was last played from: played again when its addon has it (see [openSources]).
+  final LastSource? again;
 
   /// Said over the page as it opens (a title from a metadata addon that TMDB doesn't have:
   /// why it plays from your addons with Streaming mode on).
@@ -175,6 +182,7 @@ class _SourcesPageState extends State<SourcesPage> {
     Badges.list.addListener(_badgesChanged);
     UsenetReleases.changed.addListener(_releasesChanged);
     _ask();
+    _lookForAgain();
     final notice = widget.notice;
     if (notice != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -211,6 +219,38 @@ class _SourcesPageState extends State<SourcesPage> {
   /// Something was picked here (a Usenet release opened ahead is the player's then, or let go
   /// by the pick's own open).
   bool _picked = false;
+
+  // ── the source it was played from last time ──
+
+  bool _againDone = false;
+
+  void _say(String text, IconData icon) => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (mounted) showToast(context, Text(text, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)), icon: icon);
+  });
+
+  /// Its addon gone from your addons: said at once.
+  void _lookForAgain() {
+    final a = widget.again;
+    if (a == null || _addons.any(a.from)) return;
+    _againDone = true;
+    _say("${a.addonName} isn't one of your addons anymore, so pick another source", Icons.info_outline_rounded);
+  }
+
+  /// [addon] answered ([failed]: it didn't): the source from last time plays, or the page says
+  /// it isn't there.
+  void _answered(Addon addon, {bool failed = false}) {
+    final a = widget.again;
+    if (a == null || _againDone || _picked || !a.from(addon) || !mounted) return;
+    _againDone = true;
+    final r = _results[addon.manifestUrl];
+    final s = failed || r == null ? null : a.find(r.streams, season: _ep?.season, episode: _ep?.number);
+    if (s == null) {
+      _say(failed ? "${a.addonName} didn't answer, so pick another source" : "The source you watched it on (${a.label}) isn't there anymore. Pick another", Icons.info_outline_rounded);
+      return;
+    }
+    _say('Playing from ${a.label}, as last time', Icons.play_circle_outline_rounded);
+    unawaited(_play(s));
+  }
 
   /// The season and episode a Usenet release is opened for, as the player opens it.
   int? get _usenetSeason => widget.anime != null ? null : _ep?.season;
@@ -286,6 +326,7 @@ class _SourcesPageState extends State<SourcesPage> {
                 ..torrents = got?.torrents ?? 0;
             });
             if (got != null && got.streams.any((s) => s.usenet)) _warmUsenet();
+            _answered(a);
           },
           onError: (Object e) {
             if (!mounted) return;
@@ -295,6 +336,7 @@ class _SourcesPageState extends State<SourcesPage> {
                 ..notes = e is SourceSearchFailed ? e.notes : const []
                 ..error = e is SourceSearchFailed ? 'found nothing' : (e is TimeoutException ? 'took too long' : "didn't answer");
             });
+            _answered(a, failed: e is! SourceSearchFailed);
           },
         ),
       );
@@ -1218,7 +1260,7 @@ class _Dropdown<T> extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         side: const BorderSide(color: VyseDark.stroke),
       ),
-      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx + 1, at.dy + 1),
+      position: RelativeRect.fromLTRB(InterfaceScale.inApp(at).dx, InterfaceScale.inApp(at).dy, InterfaceScale.inApp(at).dx + 1, InterfaceScale.inApp(at).dy + 1),
       items: [
         if (nullable) _item('Any', null, value == null),
         for (final (v, l, n) in options) _item(l, n, v == value, value: v),

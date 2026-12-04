@@ -126,7 +126,7 @@ void main() {
   testWidgets('a TV: Episodes fills the screen too: the seasons, and beside them the episodes of the season the ring is on', (t) async {
     await Bed.openPlayer(t, series: true);
     await Bed.down(t);
-    expect(await keys(t), ['Play / pause (Space)', 'Next episode (N)', 'Episodes (E)', 'Subtitles (C)', 'Audio', 'Sources', 'Settings (S)', 'Stream info']);
+    expect(await keys(t), ['Play / pause (Space)', 'Previous episode (P)', 'Next episode (N)', 'Episodes (E)', 'Subtitles (C)', 'Audio', 'Sources', 'Settings (S)', 'Stream info']);
     await Bed.picture(t, 'tv8/controls_series');
 
     await goTo(t, 'Episodes (E)');

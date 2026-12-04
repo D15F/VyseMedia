@@ -72,6 +72,9 @@ import '../../dpad/focusable_wrapper.dart';
 import '../../dpad/input_mode_tracker.dart';
 import 'player_chrome.dart';
 import 'player_episodes.dart';
+import 'content_warning_overlay.dart';
+import '../../data/sources/last_source.dart';
+import '../../data/catalog/content_warning.dart';
 import 'player_info.dart';
 import 'player_menus.dart';
 import 'caption_overlay.dart';
@@ -99,7 +102,10 @@ class PlayerEpisode {
 /// In a room you own, whatever you play is shared with the room the moment you press Play: it
 /// plays inside the room, like a screen share, and everyone there follows you. Only the title and
 /// timeline are shared; each device finds and plays its own copy of the video.
-Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episode, int? runtime, bool party = false}) async {
+///
+/// [again]: picked up from Continue watching. With Streaming mode off, the source it was last
+/// played from plays again when its addon still has it (LastSource).
+Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episode, int? runtime, bool party = false, bool again = false}) async {
   if (media.anime) {
     // from My List, Continue watching or History: the anime player, with AniList's details
     final Anime a;
@@ -112,7 +118,7 @@ Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episo
       return;
     }
     if (!context.mounted) return;
-    return openAnimePlayer(context, a, episode: episode?.number ?? 1);
+    return openAnimePlayer(context, a, episode: episode?.number ?? 1, again: again);
   }
   // A collection from a metadata addon (TMDB Collections and the like): its first film not
   // watched to the end plays, as the film it is.
@@ -146,7 +152,7 @@ Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episo
   }
   // Streaming mode off: you pick a source from your addons first, always. "Autoplay the best
   // source" only chooses for the next episode (see _loadPicked).
-  if (!AppSettings.streamingMode.value && !party) return openSources(context, media, episode: episode, runtime: runtime);
+  if (!AppSettings.streamingMode.value && !party) return openSources(context, media, episode: episode, runtime: runtime, again: again ? LastSource.of(media) : null);
   await Navigator.of(context, rootNavigator: true).push(PageRouteBuilder(
     transitionDuration: const Duration(milliseconds: 360),
     reverseTransitionDuration: const Duration(milliseconds: 260),
@@ -157,7 +163,7 @@ Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episo
 
 /// Plays episode [episode] of an anime from the anime servers. It's saved to Continue watching
 /// and History (and synced) like any title, and in a room you own it plays for the room.
-Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, int? episodes, Map<int, String> names = const {}}) {
+Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, int? episodes, Map<int, String> names = const {}, bool again = false}) {
   final ep = a.isMovie ? null : PlayerEpisode(season: 0, number: episode, name: names[episode]);
   if (Rooms.mine.value?.iOwn == true && AppSettings.streamingMode.value) {
     final at = WatchProgress.resumeSeconds(a.media, season: ep?.season, episode: ep?.number);
@@ -165,7 +171,14 @@ Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, in
     return openRoom(Navigator.of(context), theater: true);
   }
   if (!AppSettings.streamingMode.value) {
-    return openSources(context, a.media, episode: ep, runtime: a.duration, anime: AnimeTarget(a, episodes: episodes ?? a.aired ?? a.episodes, names: names));
+    return openSources(
+      context,
+      a.media,
+      episode: ep,
+      runtime: a.duration,
+      anime: AnimeTarget(a, episodes: episodes ?? a.aired ?? a.episodes, names: names),
+      again: again ? LastSource.of(a.media) : null,
+    );
   }
   return Navigator.of(context, rootNavigator: true).push(PageRouteBuilder(
     transitionDuration: const Duration(milliseconds: 360),
@@ -486,6 +499,13 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
   final _duration = ValueNotifier(Duration.zero);
   bool _buffering = true;
   bool _started = false; // first frame shown; the backdrop stays away after that
+
+  // The content warning (Settings > Appearance > Player): the title's rating and what's in it,
+  // top left for 7 seconds once a film or an episode starts.
+  ContentWarning? _warning;
+  bool _warningUp = false;
+  String? _warnedFor; // the episode it was shown for ('' a film)
+  Timer? _warningTimer;
   bool _playing = false;
   String? _error;
 
@@ -717,6 +737,14 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _picture.attach();
+    AppSettings.videoBrightness.addListener(_pictureBrightnessChanged);
+    if (!widget.mini) {
+      ContentWarning.of(widget.media).then((w) {
+        if (!mounted || w == null) return;
+        _warning = w;
+        if (_started) _showWarning();
+      });
+    }
     SubLog.line('==== player opened: ${widget.media.title}${widget.media.isTv ? ' (show)' : ''}');
     if (SubLog.enabled) unawaited(_player.setLogLevel('info').catchError((Object _) {}));
     _poke();
@@ -780,6 +808,10 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
         if (!_started && !_buffering && p > Duration.zero && mounted) {
           setState(() => _started = true);
           _discord();
+          _showWarning();
+          // (Streaming mode off: where it played from, for picking it up again)
+          final pick = _pick;
+          if (pick != null && !widget.party) LastSource.remember(widget.media, pick.stream, season: _ep?.season, episode: _ep?.number);
         }
       }))
       ..add(_player.streams.duration.listen((d) {
@@ -796,6 +828,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
       ..add(_player.streams.tracks.listen((t) {
         final audio = t.audio.where((a) => a.id != 'auto' && a.id != 'no').toList();
         if (mounted) setState(() => _audioTracks = audio);
+        _audioByLanguage(audio);
         _scanTimer?.cancel();
         _scanTimer = Timer(const Duration(milliseconds: 300), _scanEmbedded);
         // after every load (a reopen for a seek, a quality or server switch), make sure the
@@ -945,6 +978,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    AppSettings.videoBrightness.removeListener(_pictureBrightnessChanged);
+    _warningTimer?.cancel();
     _subCheckTimer?.cancel();
     _syncTimer?.cancel();
     SubLog.line('==== player closed');
@@ -1089,7 +1124,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
   /// [_playSource]), so it is opened again here, where the video is, on the quality it starts on
   /// on the mpv engine ([_mpvStart]), from the master narrowed to that one.
   Future<void> _narrowForMpv(StreamSource src) async {
-    final pick = _mpvStart(_variants);
+    final pick = _preferredPick(_variants) ?? _mpvStart(_variants);
     final at = _position.value;
     final url = StreamProxy.narrow(src.url, _variants[pick].url);
     setState(() => _variant = pick);
@@ -1312,6 +1347,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     }
     await mpv.setProperty('sub-delay', (_subOffset - _offset).toStringAsFixed(3));
     if (_notMpv) return; // the file goes in with the video itself: see _open
+    await _mpvBrightness();
     final path = _subPath;
     if (path == null) {
       await mpv.command(['change-list', 'sub-files', 'clr', '']);
@@ -1322,6 +1358,55 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     final lang = path == null ? null : RegExp(r'\.([a-z]{2,3})\.\w+$').firstMatch(path)?[1];
     if (lang != null) await mpv.setProperty('slang', lang);
     await mpv.setProperty('sid', _subPath != null ? 'auto' : (_embeddedSid ?? 'no'));
+  }
+
+  /// Shows the content warning for 7 seconds, once for the film and once for each episode.
+  void _showWarning() {
+    final ep = _ep;
+    final key = ep == null ? '' : '${ep.season}/${ep.number}';
+    if (_warning == null || !AppSettings.contentWarning.value || widget.mini || widget.embedded || _warnedFor == key) return;
+    _warnedFor = key;
+    setState(() => _warningUp = true);
+    _warningTimer?.cancel();
+    _warningTimer = Timer(const Duration(seconds: 7), () {
+      if (mounted) setState(() => _warningUp = false);
+    });
+  }
+
+  // ── Brightness (Settings > Playback > Player, or [ ] \ in the player) ──
+
+  /// The picture's brightness in percent: 100 is as it comes.
+  int get _pictureBrightness => AppSettings.videoBrightness.value.clamp(50, 200);
+
+  void _pictureBrightnessChanged() {
+    if (!mounted) return;
+    if (_notMpv) {
+      setState(() {}); // (the dimming over the picture)
+    } else {
+      unawaited(_mpvBrightness());
+    }
+  }
+
+  /// mpv draws it itself, on the GPU: mostly gamma, so black bars stay black, and a little
+  /// brightness when dimming.
+  Future<void> _mpvBrightness() async {
+    final b = _pictureBrightness;
+    final gamma = ((b - 100) * .5).round().clamp(-50, 50);
+    final bright = b < 100 ? ((b - 100) * .2).round() : 0;
+    try {
+      await _player.setProperty('gamma', '$gamma');
+      await _player.setProperty('brightness', '$bright');
+    } catch (_) {}
+  }
+
+  /// [ dimmer, ] brighter (10% a press, 50% to 200%), \ back to as it comes.
+  void _stepBrightness(int by) {
+    final b = by == 0 ? 100 : (_pictureBrightness + by).clamp(50, 200);
+    AppSettings.videoBrightness.set(b);
+    final note = b == 100
+        ? 'Brightness: as it comes'
+        : (_notMpv && b > 100 ? 'Brighter needs the mpv player (Settings > Playback)' : 'Brightness $b%');
+    _switch(note, () {});
   }
 
   /// Opens [m]. Media3 and an LG TV's player take the subtitle file in use along with the video
@@ -1406,6 +1491,28 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     if (widget.anime != null) _useAnimeExtras(_sources[i], _loadId); // skip times from this stream, subs from all
   }
 
+  /// The sound picked in the Audio menu while watching, by its name; it comes before Settings >
+  /// Playback > Audio language for the rest of this sitting.
+  String? _audioWanted;
+  int _audioSetFor = -1; // the load whose sound was already put on the language wanted
+
+  /// Puts the sound on the language wanted ([_audioWanted], or Settings > Playback > Audio
+  /// language) once a load's tracks are known, when the video has it and isn't on it already.
+  void _audioByLanguage(List<pz.AudioTrack> audio) {
+    final want = _audioWanted ?? AppSettings.audioLanguage.value;
+    if (want.isEmpty || audio.length < 2 || _audioSetFor == _openSeq) return;
+    final seq = _openSeq;
+    final match = audio.where((t) => _audioName(t) == want).firstOrNull ??
+        audio.where((t) => (t.title ?? '').toLowerCase().contains(want.toLowerCase())).firstOrNull;
+    if (match == null) return;
+    _audioSetFor = seq;
+    // (after the track the file starts on is reported, so the change isn't undone by it)
+    Timer(const Duration(milliseconds: 250), () {
+      if (!mounted || seq != _openSeq || _audioNow?.id == match.id) return;
+      unawaited(_player.selectAudioTrack(match).catchError((Object _) {}));
+    });
+  }
+
   String _audioName(pz.AudioTrack t) {
     final lang = t.language;
     if (lang != null && lang.isNotEmpty && lang != 'und') return sub.languageName(lang);
@@ -1442,6 +1549,35 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
 
   /// The highest quality: the first, unless this device's decoders may not take it.
   StreamVariant get _highest => _variants.firstWhere((v) => !v.decoderDoubt, orElse: () => _variants.first);
+
+  /// The quality Settings > Playback > Preferred quality asks for among [variants]: Best there is
+  /// (the tallest, or the highest bitrate when no sizes are given), or a height (that, or the
+  /// tallest below it; none below: the smallest). Null: Automatic, or nothing to choose from.
+  static int? _preferredPick(List<StreamVariant> variants) {
+    final want = AppSettings.preferredQuality.value;
+    if (want == 'auto' || variants.length < 2) return null;
+    final sized = [for (var i = 0; i < variants.length; i++) if (variants[i].lines > 0) i];
+    if (want == 'best') {
+      if (sized.isEmpty) {
+        var top = 0;
+        for (var i = 1; i < variants.length; i++) {
+          if (variants[i].bandwidth > variants[top].bandwidth) top = i;
+        }
+        return top;
+      }
+      return sized.reduce((a, b) => variants[b].lines > variants[a].lines || (variants[b].lines == variants[a].lines && variants[b].bandwidth > variants[a].bandwidth) ? b : a);
+    }
+    final h = int.tryParse(want);
+    if (h == null || sized.isEmpty) return null;
+    int? best, smallest;
+    for (final i in sized) {
+      final l = variants[i].lines;
+      // (a 1920x800 film is "1080p": its width says so, see StreamVariant.lines)
+      if (l <= h && (best == null || l > variants[best].lines)) best = i;
+      if (smallest == null || l < variants[smallest].lines) smallest = i;
+    }
+    return best ?? smallest;
+  }
 
   /// Where mpv starts on a master that has no 1080p (it is never given the whole master): the
   /// best at or below 1080p, else the smallest; a master that gives no sizes, its highest
@@ -1833,6 +1969,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     }
 
     try {
+      final lookup = await _downloadLookup();
+      final meta = <String, Object?>{'lookup': ?lookup};
       final DownloadRequest r;
       // through the torrent engine: its address is on this device and names the torrent and file
       final hash = _torrent ?? (_linkIsLocal ? u?.queryParameters['link'] : null);
@@ -1850,6 +1988,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
           trackers: _pick?.stream.trackers ?? const [],
           torrentTitle: _pick?.stream.release,
           extension: RegExp(r'\.([A-Za-z0-9]{2,4})$').firstMatch(file?.path ?? '')?[1],
+          meta: meta,
         );
       } else if (_linkIsLocal || u == null || !u.scheme.startsWith('http')) {
         // a manifest VyseTV wrote for this play (some of Movy's servers): nothing to fetch as it is
@@ -1865,15 +2004,54 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
           exactHeaders: widget.server is DirectPlayback,
           audioLanguage: _audioNow?.language,
           subtitleLanguage: AppSettings.subtitleLanguage.value,
+          meta: meta,
         );
       }
-      await Downloads.instance.add(r);
+      final item = await Downloads.instance.add(r);
       say('Added to Downloads: ${[widget.media.title, ?ep?.code].join(' · ')}');
+      unawaited(_saveSubtitleWith(item));
       if (mounted) setState(() => _panel = false); // the menu is done; the notice says the rest
     } on DownloadRefused catch (e) {
       say(e.message, icon: Icons.error_outline_rounded);
     } catch (_) {
       say("Couldn't start the download.", icon: Icons.error_outline_rounded);
+    }
+  }
+
+  /// The subtitle that goes with a download: the one on now (not one inside the video: that
+  /// comes along in the file), else the first in your language. Saved beside it, it plays with
+  /// it offline. And what the title is, so more can be looked up when it plays.
+  Future<void> _saveSubtitleWith(DownloadItem d) async {
+    try {
+      final on = _activeSubTrack;
+      sub.SubtitleTrack? track = on != null && !_cameWithVideo(on) ? on : null;
+      if (track == null && on == null) {
+        final mine = sub.inLanguage(_subtitleTracks, sub.preferredLang()).where((t) => !_isBuiltIn(t.url) && t.provider != 'Built in').toList();
+        track = mine.where((t) => !t.translated).firstOrNull ?? mine.firstOrNull;
+      }
+      if (track != null) {
+        final content = _subCache[track.url] ?? await sub.fetchSubtitleContent(track);
+        await Downloads.instance.saveSubtitle(d, content, lang: track.lang, language: track.language);
+      }
+    } catch (_) {}
+  }
+
+  /// What a download is, for its subtitles: the TMDB title and episode (an anime's episode as
+  /// TMDB counts it, when it is found there).
+  Future<Map<String, Object?>?> _downloadLookup() async {
+    final ep = _ep;
+    try {
+      final a = widget.anime;
+      if (a != null) {
+        final spot = await AnimeTmdb.find(a.anime, ep?.number ?? 1).timeout(const Duration(seconds: 6));
+        if (spot == null) return null;
+        return {'tmdb': spot.tmdbId, 'tv': !spot.movie, 'season': ?spot.season, 'episode': ?spot.episode};
+      }
+      if (!widget.media.tmdbKnown || widget.server != null) return null;
+      final (s, e) = await MetaAddons.tmdbEpisode(widget.media, ep?.season, ep?.number);
+      return {'tmdb': widget.media.id, 'tv': widget.media.isTv, 'season': ?s, 'episode': ?e};
+    } catch (_) {
+      return null;
     }
   }
 
@@ -2188,6 +2366,10 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     await _playSource(src, at: _resumeAt);
     if (!mounted || id != _loadId) return;
     _loadSubtitles(id, stream.subtitles);
+    // (a download: the subtitle sites' too, for its title, after its own)
+    stream.moreSubtitles?.then((more) {
+      if (mounted && id == _loadId && more.isNotEmpty) _loadSubtitles(id, [...stream.subtitles, ...more]);
+    });
   }
 
   // ── a source picked from your addons ──
@@ -4253,9 +4435,10 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
       final files = [for (final q in src.qualities) StreamVariant(url: q.url, name: q.label)];
       final hd = files.indexWhere((v) => v.label == '1080p');
       final own = src.playsUrlFirst ? files.indexWhere((v) => v.url == src.url) : -1;
+      final wanted = _preferredPick(files);
       setState(() {
         _variants = files;
-        _variant = files.isEmpty ? null : (own >= 0 ? own : (hd >= 0 ? hd : 0));
+        _variant = files.isEmpty ? null : (wanted ?? (own >= 0 ? own : (hd >= 0 ? hd : 0)));
       });
       _playUrl = _variant == null ? src.url : files[_variant!].url;
       await _prepOpen();
@@ -4278,7 +4461,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     final hd = variants.indexWhere((v) => v.label == '1080p');
     // (a film source's link starts on the size its source picked: CNO's is its 4K)
     final own = src.playsUrlFirst ? variants.indexWhere((v) => v.url == src.url) : -1;
-    var pick = own >= 0 ? own : (hd >= 0 ? hd : (src.qualities.isNotEmpty ? 0 : null));
+    // (Settings > Playback > Preferred quality, when it isn't Automatic, comes before both)
+    var pick = _preferredPick(variants) ?? (own >= 0 ? own : (hd >= 0 ? hd : (src.qualities.isNotEmpty ? 0 : null)));
     // mpv is never handed a master with several qualities: FFmpeg opens and probes every one of
     // them and their sound and subtitles, one after another, before it plays a frame (a 4K
     // master took longer than the start watch). It plays one, picked here, from a master narrowed
@@ -4484,6 +4668,21 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
       showToast(context, const Text("That's the latest episode", style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)), icon: Icons.check_rounded);
     } else {
       _goTo(next, next: true);
+    }
+  }
+
+  /// The episode before this one (Previous episode, P): from a season's first episode, the last
+  /// of the season before.
+  Future<void> _playPrevious() async {
+    if (_follower) return _hostOnly();
+    final store = _store, ep = _ep;
+    if (store == null || ep == null) return;
+    final prev = await store.before(ep).catchError((Object _) => null);
+    if (!mounted) return;
+    if (prev == null) {
+      showToast(context, const Text("That's the first episode", style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)), icon: Icons.first_page_rounded);
+    } else {
+      _goTo(prev);
     }
   }
 
@@ -5182,13 +5381,19 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
         const SingleActivator(LogicalKeyboardKey.mediaRewind): () => _seek(_position.value - Duration(seconds: AppSettings.seekSeconds.value)),
         const SingleActivator(LogicalKeyboardKey.mediaSkipBackward): () => _seek(_position.value - Duration(seconds: AppSettings.seekSeconds.value)),
         const SingleActivator(LogicalKeyboardKey.mediaTrackNext, includeRepeats: false): _playNext,
+        const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious, includeRepeats: false): _playPrevious,
         const SingleActivator(LogicalKeyboardKey.space): _togglePause,
         const SingleActivator(LogicalKeyboardKey.keyS): () => _openPanel(),
         const SingleActivator(LogicalKeyboardKey.keyC): () => _openPanel(_Tab.subtitles),
         const SingleActivator(LogicalKeyboardKey.keyF): _toggleFullscreen,
         const SingleActivator(LogicalKeyboardKey.keyE): _toggleEpisodes,
         const SingleActivator(LogicalKeyboardKey.keyN): _playNext,
+        const SingleActivator(LogicalKeyboardKey.keyP): _playPrevious,
+        if (_pipOk) const SingleActivator(LogicalKeyboardKey.keyI, includeRepeats: false): _enterPip,
         const SingleActivator(LogicalKeyboardKey.keyM): _minimize,
+        const SingleActivator(LogicalKeyboardKey.bracketLeft): () => _stepBrightness(-10),
+        const SingleActivator(LogicalKeyboardKey.bracketRight): () => _stepBrightness(10),
+        const SingleActivator(LogicalKeyboardKey.backslash): () => _stepBrightness(0),
         // With focus on the picture (the controls hidden, or a mouse in charge) the arrows
         // are the player's: Left and Right seek, as always; Up, Down and OK bring the controls
         // up. With focus on a control they move between controls instead.
@@ -5239,6 +5444,9 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                 // The player: mpv renders into a native surface behind Flutter; VyseVideo
                 // clears the pixels here so it shows through whatever the page paints below.
                 Positioned.fill(child: pz.VyseVideo(key: _videoKey, player: _player)),
+                // (Media3 and a TV's player can't change the picture: dimmer is a shade over it)
+                if (_notMpv && _pictureBrightness < 100)
+                  Positioned.fill(child: IgnorePointer(child: ColoredBox(color: Colors.black.withValues(alpha: (100 - _pictureBrightness) / 100)))),
                 if (_veil) const Positioned.fill(child: ColoredBox(color: Colors.black)),
                 if (!_started)
                   Positioned.fill(child: RepaintBoundary(child: _Backdrop(media: widget.media))),
@@ -5258,6 +5466,17 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                     child: Center(child: _SkipBadge(forward: _tapSkip > 0, seconds: _tapSkips * AppSettings.seekSeconds.value)),
                   ),
                 if (_held) Positioned(top: top + 18, left: 0, right: 0, child: const Center(child: _FastBadge())),
+                // the content warning, top left (under the title while the controls are up)
+                if (_warning case final w?)
+                  Positioned(
+                    left: side + 12 + MediaQuery.paddingOf(context).left,
+                    top: top + (_chromeUp ? (phone ? 70 : 104) : (phone ? 20 : 40)),
+                    child: AnimatedOpacity(
+                      opacity: _warningUp && !_panel && !_episodes && !_sync ? 1 : 0,
+                      duration: const Duration(milliseconds: 450),
+                      child: ContentWarningOverlay(warning: w, scale: tvMenus ? 1.3 : (phone ? .9 : 1)),
+                    ),
+                  ),
                 // Shade behind the controls, so they read over any picture.
                 _fade(
                   Align(
@@ -5384,6 +5603,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                               onSettings: _openPanel,
                               onEpisodes: _store == null ? null : _toggleEpisodes,
                               onNext: _store == null && widget.anime == null ? null : _playNext,
+                              onPrevious: _store == null ? null : _playPrevious,
                               shapeLabel: _shape == PictureShape.fit ? null : _shape.label,
                               onShape: () {
                                 _setShape(_shape.next, note: true);
@@ -5404,6 +5624,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                               onInfo: () => _openPanel(_Tab.info),
                               onEpisodes: _store == null ? null : _toggleEpisodes,
                               onNext: _store == null && widget.anime == null ? null : _playNext,
+                              onPrevious: _store == null ? null : _playPrevious,
                             )
                           else
                             PlayerDock(
@@ -5428,6 +5649,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                               onSettings: _openPanel,
                               onEpisodes: _store == null ? null : _toggleEpisodes,
                               onNext: _store == null && widget.anime == null ? null : _playNext,
+                              onPrevious: _store == null ? null : _playPrevious,
+                              onPip: _pipOk && !widget.embedded ? _enterPip : null,
                               onFullscreen: isDesktopNative ? _toggleFullscreen : null,
                             ),
                         ],
@@ -5598,6 +5821,7 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
                             episode: _upNext!,
                             auto: _upNextAtEnd,
                             compact: phone,
+                            countdown: upNextWait,
                             onPlay: () {
                               final next = _upNext;
                               if (next != null) _goTo(next, next: true);
@@ -5797,6 +6021,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
             onTap: () {
               if (t.id == _audioNow?.id) return;
               _switch('Switching to ${_audioName(t)}', () {});
+              _audioWanted = _audioName(t); // (and kept through reopens and the next episodes)
+              _audioSetFor = _openSeq;
               _player.selectAudioTrack(t);
             },
           ),

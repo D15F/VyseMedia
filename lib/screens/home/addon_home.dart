@@ -9,6 +9,7 @@ import '../../core/theme.dart';
 import '../../core/tv_theme.dart' show tvLook;
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
+import '../../data/catalog/unreleased.dart';
 import '../../data/sources/addons.dart';
 import '../../dpad/dpad_reveal.dart';
 import '../../widgets/common.dart';
@@ -49,7 +50,7 @@ abstract final class AddonHome {
     Object? error;
     for (final r in refs) {
       try {
-        art = [...art, ...(await MetaAddons.page(r.addon, r.catalog)).where((m) => m.backdropPath != null && !art.any((x) => x.key == m.key))];
+        art = [...art, ...Unreleased.browsing(await MetaAddons.page(r.addon, r.catalog)).where((m) => m.backdropPath != null && !art.any((x) => x.key == m.key))];
         if (art.length >= 8) break;
       } catch (e) {
         error = e;
@@ -144,7 +145,8 @@ class _CatalogShelfState extends State<CatalogShelf> {
       titleWidget: CatalogTitle(ref: ref),
       hideOnError: true,
       load: () async {
-        final l = await MetaAddons.page(ref.addon, ref.catalog);
+        // (titles not out yet left out as Settings > Appearance > Unreleased titles says)
+        final l = Unreleased.browsing(await MetaAddons.page(ref.addon, ref.catalog));
         final shape = MetaAddons.shapeOf(ref);
         if (shape != _shape) {
           WidgetsBinding.instance.addPostFrameCallback((_) {

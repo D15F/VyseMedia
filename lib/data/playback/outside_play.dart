@@ -20,10 +20,13 @@ import '../catalog/tmdb.dart' show Media;
 
 /// What the player opens for one title or episode.
 class ServerStream {
-  const ServerStream({required this.source, this.resumeAt, this.subtitles = const [], this.segments});
+  const ServerStream({required this.source, this.resumeAt, this.subtitles = const [], this.segments, this.moreSubtitles});
   final StreamSource source;
   final Duration? resumeAt;
   final List<sub.SubtitleTrack> subtitles;
+
+  /// More, looked up while it plays (a download's title on the subtitle sites).
+  final Future<List<sub.SubtitleTrack>>? moreSubtitles;
 
   /// Intro / credits markers, when whoever serves it has them.
   final Future<List<Segment>>? segments;
@@ -74,6 +77,8 @@ class DirectPlayback implements OutsidePlayback {
     this.onProgress,
     this.onClose,
     this.downloadable = true,
+    this.subtitles = const [],
+    this.lookup,
     String? poster,
     String? backdrop,
   }) : media = Media(id: url.hashCode & 0x3fffffff, title: title, isTv: false, posterPath: poster, backdropPath: backdrop);
@@ -92,6 +97,12 @@ class DirectPlayback implements OutsidePlayback {
 
   /// Whether the player offers to download it (not something already downloaded).
   final bool downloadable;
+
+  /// Subtitle files that go with it (a download's, saved beside it).
+  final List<sub.SubtitleTrack> subtitles;
+
+  /// The TMDB title it is ({tmdb, tv, season, episode}), to look up more subtitles by.
+  final Map<String, Object?>? lookup;
 
   /// Told where you are, so a download remembers its place.
   final void Function(Duration position, Duration duration)? onProgress;
@@ -134,7 +145,18 @@ class DirectPlayback implements OutsidePlayback {
         hls: isHls,
       ),
       resumeAt: resumeAt,
+      subtitles: subtitles,
+      moreSubtitles: _lookUp(),
     );
+  }
+
+  Future<List<sub.SubtitleTrack>>? _lookUp() {
+    final l = lookup;
+    final id = (l?['tmdb'] as num?)?.toInt();
+    if (l == null || id == null) return null;
+    return sub
+        .fetchSubtitlesFor(id, tv: l['tv'] == true, season: (l['season'] as num?)?.toInt(), episode: (l['episode'] as num?)?.toInt())
+        .catchError((Object _) => <sub.SubtitleTrack>[]);
   }
 
   /// Reads the start of the link: a playlist says so in its first line.

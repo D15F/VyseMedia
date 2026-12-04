@@ -256,7 +256,7 @@ class TraktTracker {
   static Map<String, dynamic> _item(MediaRef ref) => {
     if (ref.title.isNotEmpty) 'title': ref.title,
     'year': ?ref.year,
-    'ids': {'tmdb': ?ref.tmdb},
+    'ids': {'tmdb': ?ref.tmdb, 'imdb': ?ref.imdb},
   };
 
   /// What to name the item as on Trakt: a film, a show's episode (TMDB numbering, which Trakt
@@ -338,12 +338,20 @@ class TraktTracker {
         await TokenStore.write(TrackerId.trakt, next);
         return next;
       }
-      if (r.statusCode >= 500 || r.statusCode == 429) throw const TrackerRetryException('Trakt is unavailable');
-      throw const TrackerAuthException('Trakt sign-in expired'); // 400 / 401 invalid_grant
+      // only Trakt's own OAuth answer (400 / 401 with an error such as invalid_grant) ends the
+      // sign-in; anything else (a Cloudflare check page, a 403, a 5xx) leaves the refresh token
+      // unused, so it's tried again later
+      if ((r.statusCode == 400 || r.statusCode == 401) && j is Map && j['error'] != null) {
+        throw const TrackerAuthException('Trakt sign-in expired');
+      }
+      throw TrackerRetryException("Trakt didn't renew the sign-in (HTTP ${r.statusCode})", after: const Duration(minutes: 5));
     } finally {
       _refreshing = null;
     }
   }();
+
+  /// No new attempt to renew until then, while the access token still works.
+  static DateTime _refreshAgainAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   static Future<TrackerToken> _current() async {
     final t = await TokenStore.read(TrackerId.trakt);
@@ -352,9 +360,32 @@ class TraktTracker {
     if (t.refresh != null && end != null) {
       final life = end.difference(t.createdAt);
       final left = end.difference(DateTime.now());
-      if (left < life * 0.25 || left < const Duration(minutes: 10)) return _refresh(t);
+      if (left <= Duration.zero) return _refresh(t);
+      // renewed ahead of time; if that fails the token still has a while to go, so it's used
+      // until then rather than turning the update away
+      if ((left < life * 0.25 || left < const Duration(minutes: 10)) && DateTime.now().isAfter(_refreshAgainAt)) {
+        try {
+          return await _refresh(t);
+        } catch (_) {
+          _refreshAgainAt = DateTime.now().add(const Duration(minutes: 10));
+        }
+      }
     }
     return t;
+  }
+
+  /// While Trakt has asked VyseTV to wait, calls fail at once (to be retried when it said)
+  /// instead of queuing behind the wait, which held up every other service's updates too.
+  static void _notBlocked() {
+    if (traktGate.blocked) throw TrackerRetryException(_waitWhy, after: traktGate.blockedFor);
+  }
+
+  /// Why Trakt last asked VyseTV to wait.
+  static String _waitWhy = 'Trakt asked VyseTV to wait';
+
+  static void _block(Duration d, String why) {
+    traktGate.blockFor(d);
+    _waitWhy = why;
   }
 
   // ── reading your lists ──
@@ -488,14 +519,18 @@ class TraktTracker {
   }
 
   /// The OAuth endpoints (JSON, no sign-in).
-  static Future<http.Response> _post(String url, Map<String, String> body) => traktGate.run(
-    () => netClient
-        .post(Uri.parse(url), headers: _headers(), body: json.encode(body))
-        .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Trakt timed out')),
-  );
+  static Future<http.Response> _post(String url, Map<String, String> body) async {
+    _notBlocked();
+    return traktGate.run(
+      () => netClient
+          .post(Uri.parse(url), headers: _headers(), body: json.encode(body))
+          .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Trakt timed out')),
+    );
+  }
 
   /// One signed API call, errors sorted into retry / sign in again / give up.
   static Future<http.Response> _send(String method, String path, {Object? body, TrackerToken? token, bool refreshed = false}) async {
+    _notBlocked();
     final t = token ?? await _current();
     final r = await traktGate.run(() {
       final req = http.Request(method, Uri.parse('$_api$path'))..headers.addAll(_headers(t.access));
@@ -512,9 +547,14 @@ class TraktTracker {
         if (refreshed || t.refresh == null) throw const TrackerAuthException('Trakt sign-in expired');
         return _send(method, path, body: body, token: await _refresh(t), refreshed: true);
       case 403:
-        // an unknown or unapproved app: nothing will work for a while
-        traktGate.blockFor(const Duration(hours: 1));
-        throw const TrackerRetryException("Trakt isn't accepting VyseTV right now", after: Duration(hours: 1));
+        // an unknown or unapproved app: nothing will work for a while. (A Cloudflare check
+        // page is an HTML 403 for this one request: tried again in a few minutes instead.)
+        if (_json(r) == null && r.body.trimLeft().startsWith('<')) {
+          throw const TrackerRetryException('Trakt is checking the connection', after: Duration(minutes: 5));
+        }
+        const why = "Trakt isn't accepting VyseTV right now";
+        _block(const Duration(hours: 1), why);
+        throw const TrackerRetryException(why, after: Duration(hours: 1));
       case 404:
         throw const TrackerSkipException('Not on Trakt', unmatched: true);
       case 420:
@@ -527,7 +567,7 @@ class TraktTracker {
         throw const TrackerSkipException('That needs Trakt VIP');
       case 429:
         final wait = retryAfter(r.headers, fallback: const Duration(seconds: 30));
-        traktGate.blockFor(wait);
+        _block(wait, 'Trakt asked to slow down');
         throw TrackerRetryException('Trakt asked to slow down', after: wait);
       default:
         if (code >= 500) throw const TrackerRetryException('Trakt is having trouble', after: Duration(seconds: 30));

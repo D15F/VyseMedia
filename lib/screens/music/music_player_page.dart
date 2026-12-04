@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -6,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/compat.dart' show reorderTo;
 import '../../core/layout.dart';
+import '../../core/platform/platform_detector.dart';
 import '../../core/theme.dart';
 import '../../core/lean.dart';
 import '../../data/music/music_player.dart';
@@ -15,6 +18,7 @@ import '../../models/music/music_track.dart';
 import '../../dpad/dpad_picture.dart';
 import '../../dpad/dpad_seek.dart';
 import '../../dpad/dpad_traversal.dart';
+import '../../dpad/focus_navigation_intent.dart' show DirectionalShortcutFocusNode;
 import '../../widgets/common.dart';
 import '../../widgets/music_widgets.dart';
 import '../../widgets/section_chrome.dart';
@@ -24,16 +28,37 @@ import '../shell/shell.dart' show WindowBar;
 import 'music_ui.dart' show LikeButton, showAddToPlaylist;
 
 /// Full-screen player: blurred artwork, big cover, seek bar and transport, with Lyrics and Up next
-/// beside it on wide screens (tabs on phones). Space plays / pauses, ← → seek, Esc closes.
+/// beside it on wide screens (tabs on phones). Space plays / pauses, ← → seek, Esc closes. On a
+/// TV it also has Screen off.
 class MusicPlayerPage extends StatefulWidget {
   const MusicPlayerPage({super.key});
+
+  /// Whether a full player is on screen (or under something opened from it).
+  static bool get isOpen => _MusicPlayerPageState._open > 0;
 
   @override
   State<MusicPlayerPage> createState() => _MusicPlayerPageState();
 }
 
+/// The keys a TV keeps for its own volume: they never wake the screen, and they still reach it.
+final _volumeKeys = <LogicalKeyboardKey>{LogicalKeyboardKey.audioVolumeUp, LogicalKeyboardKey.audioVolumeDown, LogicalKeyboardKey.audioVolumeMute};
+
 class _MusicPlayerPageState extends State<MusicPlayerPage> {
+  static int _open = 0;
   final _p = MusicPlayer.instance;
+
+  // Screen off (a TV's): the screen goes black while the music plays on, so nothing stays still
+  // long enough to burn into the panel (a tester's request). A dim line with the time and the
+  // song moves about now and then. Any key, or a touch, brings the page back and does nothing
+  // else: Back doesn't leave the page, OK presses nothing, Play doesn't pause. Only the TV's
+  // own volume keys go on to the TV, and leave the screen off.
+  bool _dark = false;
+  late final _darkNode = DirectionalShortcutFocusNode(debugLabel: 'screen off', skipTraversal: true, consumesDirectionalKeys: (_) => false);
+  FocusNode? _beforeDark;
+  LogicalKeyboardKey? _waking; // the key that brought the page back, until it is let go
+  Timer? _darkTick;
+  final _random = math.Random();
+  Alignment _lineAt = const Alignment(0, .3);
 
   /// Phone only: 0 artwork, 1 lyrics, 2 queue. Wide screens: 1 lyrics, 2 queue in the side panel.
   int _view = 0;
@@ -54,16 +79,75 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   @override
   void initState() {
     super.initState();
+    _open++;
     _picture.attach();
+    FocusManager.instance.addEarlyKeyEventHandler(_darkKeys);
   }
 
   @override
   void dispose() {
+    _open--;
+    FocusManager.instance.removeEarlyKeyEventHandler(_darkKeys);
+    _darkTick?.cancel();
+    _darkNode.dispose();
     _picture.dispose();
     super.dispose();
   }
 
   void _close() => Navigator.of(context).maybePop();
+
+  void _screenOff() {
+    if (_dark) return;
+    _beforeDark = FocusManager.instance.primaryFocus;
+    _waking = null;
+    setState(() => _dark = true);
+    // focus waits on the black screen itself (it draws no ring), not on a button hidden under it
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _dark) _darkNode.requestFocus();
+    });
+    _darkTick = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (mounted) setState(() => _lineAt = Alignment(_random.nextDouble() * 1.6 - .8, _random.nextDouble() * 1.6 - .8));
+    });
+  }
+
+  void _wake() {
+    if (!_dark) return;
+    _darkTick?.cancel();
+    _darkTick = null;
+    final back = _beforeDark;
+    _beforeDark = null;
+    // back where you were (on Screen off), else onto the controls
+    if (back != null && Dpad.isStop(back)) {
+      back.requestFocus();
+    } else {
+      _picture.node.requestFocus();
+    }
+    setState(() => _dark = false);
+  }
+
+  /// Every key, before anything else sees it, while the screen is off and for the rest of the
+  /// press that turns it back on (its repeats and its release).
+  KeyEventResult _darkKeys(KeyEvent event) {
+    final key = event.logicalKey;
+    if (!_dark && _waking == null) return KeyEventResult.ignored;
+    if (_volumeKeys.contains(key)) return KeyEventResult.ignored;
+    if (_dark) {
+      // (only a key going down: the release of the OK that pressed Screen off comes after)
+      if (event is KeyDownEvent) {
+        _waking = key;
+        _wake();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key != _waking) return KeyEventResult.ignored;
+    // a fresh press of it: its release was lost somewhere, and this one is a press like any other
+    if (event is KeyDownEvent) {
+      _waking = null;
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyUpEvent) _waking = null;
+    return KeyEventResult.handled;
+  }
 
   void _seekBy(int seconds) {
     final d = _p.position.value + Duration(seconds: seconds);
@@ -75,67 +159,80 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     final phone = Layout.isPhone(context);
     final top = Layout.windowChrome(context);
     _picture.watchMode(context);
-    return CallbackShortcuts(
-      bindings: {
-        // Back: Escape, a remote's Back, a controller's B. Held, it is still one Back.
-        const SingleActivator(LogicalKeyboardKey.escape, includeRepeats: false): _close,
-        const SingleActivator(LogicalKeyboardKey.goBack, includeRepeats: false): _close,
-        const SingleActivator(LogicalKeyboardKey.browserBack, includeRepeats: false): _close,
-        const SingleActivator(LogicalKeyboardKey.gameButtonB, includeRepeats: false): _close,
-        const SingleActivator(LogicalKeyboardKey.space): _p.toggle,
-        // a remote's media keys, wherever focus is
-        const SingleActivator(LogicalKeyboardKey.mediaPlayPause, includeRepeats: false): _p.toggle,
-        const SingleActivator(LogicalKeyboardKey.mediaTrackNext, includeRepeats: false): _p.next,
-        const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious, includeRepeats: false): _p.previous,
-        const SingleActivator(LogicalKeyboardKey.mediaFastForward): () => _seekBy(5),
-        const SingleActivator(LogicalKeyboardKey.mediaRewind): () => _seekBy(-5),
-        // with focus on the page itself (a mouse in charge) Left and Right seek, as always
-        if (_picture.onPicture) ...{
-          const SingleActivator(LogicalKeyboardKey.arrowRight): () => _seekBy(5),
-          const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _seekBy(-5),
-          const SingleActivator(LogicalKeyboardKey.arrowUp, includeRepeats: false): _picture.toControls,
-          const SingleActivator(LogicalKeyboardKey.arrowDown, includeRepeats: false): _picture.toControls,
-          const SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false): _picture.toControls,
-          const SingleActivator(LogicalKeyboardKey.select, includeRepeats: false): _picture.toControls,
-          const SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false): _picture.toControls,
-        },
+    // (Back with the screen off, however it comes: the screen comes back, the page stays)
+    return PopScope(
+      canPop: !_dark,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _wake();
       },
-      child: Focus(
-        focusNode: _picture.node,
-        autofocus: true,
-        child: Scaffold(
-          backgroundColor: VyseDark.bg,
-          body: ListenableBuilder(
-            listenable: _p,
-            builder: (context, _) {
-              final t = _p.current;
-              if (t == null) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted) _close();
-                });
-                return const SizedBox.shrink();
-              }
-              return Stack(children: [
-                Positioned.fill(child: _Backdrop(url: t.coverUrl)),
-                SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(phone ? 20 : 40, top + (phone ? 8 : 16), phone ? 20 : 40, phone ? 16 : 28),
-                    child: Column(children: [
-                      _topBar(t),
-                      SizedBox(height: phone ? 12 : 24),
-                      Expanded(child: phone ? _phoneBody(t) : _wideBody(t)),
-                    ]),
-                  ),
-                ),
-                if (isDesktopNative) Positioned(top: 0, left: 0, right: 0, child: DpadRegion(node: _picture.windowBar, child: const WindowBar())),
-              ]);
-            },
-          ),
+      child: CallbackShortcuts(
+        bindings: {
+          // Back: Escape, a remote's Back, a controller's B. Held, it is still one Back.
+          const SingleActivator(LogicalKeyboardKey.escape, includeRepeats: false): _close,
+          const SingleActivator(LogicalKeyboardKey.goBack, includeRepeats: false): _close,
+          const SingleActivator(LogicalKeyboardKey.browserBack, includeRepeats: false): _close,
+          const SingleActivator(LogicalKeyboardKey.gameButtonB, includeRepeats: false): _close,
+          const SingleActivator(LogicalKeyboardKey.space): _p.toggle,
+          // a remote's media keys, wherever focus is
+          const SingleActivator(LogicalKeyboardKey.mediaPlayPause, includeRepeats: false): _p.toggle,
+          const SingleActivator(LogicalKeyboardKey.mediaTrackNext, includeRepeats: false): _p.next,
+          const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious, includeRepeats: false): _p.previous,
+          const SingleActivator(LogicalKeyboardKey.mediaFastForward): () => _seekBy(5),
+          const SingleActivator(LogicalKeyboardKey.mediaRewind): () => _seekBy(-5),
+          // with focus on the page itself (a mouse in charge) Left and Right seek, as always
+          if (_picture.onPicture) ...{
+            const SingleActivator(LogicalKeyboardKey.arrowRight): () => _seekBy(5),
+            const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _seekBy(-5),
+            const SingleActivator(LogicalKeyboardKey.arrowUp, includeRepeats: false): _picture.toControls,
+            const SingleActivator(LogicalKeyboardKey.arrowDown, includeRepeats: false): _picture.toControls,
+            const SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false): _picture.toControls,
+            const SingleActivator(LogicalKeyboardKey.select, includeRepeats: false): _picture.toControls,
+            const SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false): _picture.toControls,
+          },
+        },
+        child: Focus(
+          focusNode: _picture.node,
+          autofocus: true,
+          child: Stack(fit: StackFit.expand, children: [
+            // (not drawn at all while the screen is off: on a TV the cover's wash costs a draw)
+            Offstage(offstage: _dark, child: _page(phone, top)),
+            if (_dark) _ScreenOff(node: _darkNode, lineAt: _lineAt, onWake: _wake),
+          ]),
         ),
       ),
     );
   }
+
+  Widget _page(bool phone, double top) => Scaffold(
+        backgroundColor: VyseDark.bg,
+        body: ListenableBuilder(
+          listenable: _p,
+          builder: (context, _) {
+            final t = _p.current;
+            if (t == null) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _close();
+              });
+              return const SizedBox.shrink();
+            }
+            return Stack(children: [
+              Positioned.fill(child: _Backdrop(url: t.coverUrl)),
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(phone ? 20 : 40, top + (phone ? 8 : 16), phone ? 20 : 40, phone ? 16 : 28),
+                  child: Column(children: [
+                    _topBar(t),
+                    SizedBox(height: phone ? 12 : 24),
+                    Expanded(child: phone ? _phoneBody(t) : _wideBody(t)),
+                  ]),
+                ),
+              ),
+              if (isDesktopNative) Positioned(top: 0, left: 0, right: 0, child: DpadRegion(node: _picture.windowBar, child: const WindowBar())),
+            ]);
+          },
+        ),
+      );
 
   Widget _topBar(MusicTrack t) => DpadRail(onEdge: _picture.toWindowBar, child: Row(children: [
         GlassIconButton(icon: Icons.keyboard_arrow_down_rounded, label: 'Close (Esc)', size: 40, onTap: _close),
@@ -146,6 +243,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           Text(t.album, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
         ]),
         const Spacer(),
+        // (in words, not an icon alone: a TV shows no tooltips)
+        if (PlatformDetector.isTV()) ...[
+          PillButton(icon: Icons.bedtime_rounded, label: 'Screen off', onTap: _screenOff),
+          const SizedBox(width: 8),
+        ],
         if (Rooms.mine.value != null && WatchParty.canControl && WatchParty.state.value?.isMusic != true) ...[
           GlassIconButton(icon: Icons.groups_rounded, label: 'Play in my room', size: 40, onTap: () => shareMusicWithRoom(context)),
           const SizedBox(width: 8),
@@ -238,6 +340,65 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           ),
         ),
       ]);
+}
+
+/// The screen turned off: black, with a dim line (the time, the song) that moves now and then.
+/// The page's own key handler wakes it; this holds focus meanwhile and answers a touch.
+class _ScreenOff extends StatelessWidget {
+  const _ScreenOff({required this.node, required this.lineAt, required this.onWake});
+  final FocusNode node;
+  final Alignment lineAt;
+  final VoidCallback onWake;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MusicPlayer.instance;
+    final dim = Colors.white.withValues(alpha: .22);
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) => onWake(),
+      child: Focus(
+        focusNode: node,
+        // (whatever the page's handler left: the TV's volume goes on to the TV)
+        onKeyEvent: (_, event) => _volumeKeys.contains(event.logicalKey) ? KeyEventResult.ignored : KeyEventResult.handled,
+        // (a Material of its own for the text: this sits beside the page's Scaffold, not in it)
+        child: Material(
+          type: MaterialType.transparency,
+          child: ColoredBox(
+            color: Colors.black,
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(40),
+                child: Align(
+                  alignment: lineAt,
+                  child: ListenableBuilder(
+                    listenable: p,
+                    builder: (context, _) {
+                      final t = p.current;
+                      final time = MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.now(), alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context));
+                      return Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text(time, style: TextStyle(fontSize: 34, fontWeight: FontWeight.w300, color: dim, fontFeatures: const [FontFeature.tabularFigures()])),
+                        if (t != null) ...[
+                          const SizedBox(height: 4),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 420),
+                            child: Text('${t.title}  ·  ${t.artist}',
+                                maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: TextStyle(fontSize: 13, color: dim)),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        Text('Press any key', style: TextStyle(fontSize: 11, color: Colors.white.withValues(alpha: .14))),
+                      ]);
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _Backdrop extends StatelessWidget {
@@ -433,16 +594,19 @@ class _Transport extends StatelessWidget {
       const SizedBox(width: 10),
       IconButton(tooltip: 'Previous', onPressed: p.previous, iconSize: 34, icon: const Icon(Icons.skip_previous_rounded)),
       const SizedBox(width: 10),
-      p.resolving || p.buffering
-          ? Container(
-              width: 66,
-              height: 66,
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.white.withValues(alpha: .1)),
-              child: CircularProgressIndicator(strokeWidth: 2.4, color: accentOf(context)),
-            )
-          // with a D-pad, the page starts here
-          : DpadStart(child: PlayBubble(onTap: p.toggle, size: 66, playing: p.playing)),
+      // With a D-pad, the page starts here. It stays while the song loads (a spinner in it), so
+      // focus is on it from the start: on a TV the player comes up as a song is picked, before
+      // it has been found, and with only a spinner here focus went to Close.
+      DpadStart(
+        child: PlayBubble(
+          onTap: () {
+            if (!p.resolving && !p.buffering) p.toggle();
+          },
+          size: 66,
+          playing: p.playing,
+          loading: p.resolving || p.buffering,
+        ),
+      ),
       const SizedBox(width: 10),
       IconButton(tooltip: 'Next', onPressed: p.next, iconSize: 34, icon: const Icon(Icons.skip_next_rounded)),
       const SizedBox(width: 10),

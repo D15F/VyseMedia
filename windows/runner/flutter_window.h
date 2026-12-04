@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "gamepads.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -42,6 +43,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> process_channel_;
   // Installed font families, for Settings > Subtitles (libass finds them by name).
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> fonts_channel_;
+  // "vyse/gamepad": game controllers, for lib/dpad/gamepad.dart (gamepads.h)
+  std::unique_ptr<Gamepads> gamepads_;
   HANDLE kill_job_ = nullptr;
   HICON badge_icon_ = nullptr;
   void SetBadge(const std::vector<uint8_t>* rgba, int width, int height, const std::wstring& label);

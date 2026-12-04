@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show SliverConstraints, SliverGridLayout, SliverGridRegularTileLayout;
 
 import '../core/baked_gradient.dart';
+import '../data/catalog/genre_mode.dart';
 import '../core/layout.dart';
 import '../core/theme.dart';
 import '../core/tv_theme.dart' show tvLook;
@@ -57,7 +58,7 @@ class SectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final phone = Layout.isPhone(context);
     final canPop = Navigator.of(context).canPop();
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    final header = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (canPop) ...[
         Transform.translate(offset: const Offset(-8, 0), child: BackLink(onTap: () => Navigator.of(context).maybePop())),
         const SizedBox(height: 10),
@@ -81,6 +82,10 @@ class SectionHeader extends StatelessWidget {
         ?trailing,
       ]),
     ]);
+    // Back and the header's own buttons are a row for a remote: Right from Back reaches them
+    // (they sit a line lower, by the title, so they were never "in line" with it: a site's Pin
+    // and the Manga page's Sources, opened as pages, couldn't be reached), Left comes back.
+    return canPop && trailing != null ? DpadRail(child: header) : header;
   }
 }
 
@@ -338,6 +343,99 @@ class FilterChipPill extends StatelessWidget {
       );
 }
 
+/// A genre that narrows a list three ways ([GenreMode]). Each tap (OK on a remote) moves it on:
+/// off, any of (OR: amber, a tick), must have (AND: green, a plus), not (NOT: red, a minus, struck
+/// through), off again. Drawn as the filter panels' chips are, in every look.
+class GenreChip extends StatelessWidget {
+  const GenreChip({super.key, required this.label, required this.mode, required this.onTap});
+  final String label;
+  final GenreMode mode;
+  final VoidCallback onTap;
+
+  /// Each state's colour (deeper in a light app, to read on it).
+  static Color tone(GenreMode mode) => switch (mode) {
+        GenreMode.or => VyseColors.light ? const Color(0xFFB7791F) : const Color(0xFFF5C451),
+        GenreMode.and => VyseColors.light ? const Color(0xFF15803D) : const Color(0xFF4ADE80),
+        GenreMode.not => VyseColors.light ? const Color(0xFFDC2626) : const Color(0xFFF87171),
+        GenreMode.off => VyseColors.textDim,
+      };
+
+  static IconData? mark(GenreMode mode) => switch (mode) {
+        GenreMode.or => Icons.check_rounded,
+        GenreMode.and => Icons.add_rounded,
+        GenreMode.not => Icons.remove_rounded,
+        GenreMode.off => null,
+      };
+
+  /// The state in words, for a screen reader.
+  static String words(GenreMode mode) => switch (mode) {
+        GenreMode.or => 'any of',
+        GenreMode.and => 'must have',
+        GenreMode.not => 'excluded',
+        GenreMode.off => 'off',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final on = mode != GenreMode.off;
+    final tone = GenreChip.tone(mode);
+    final icon = mark(mode);
+    return Semantics(
+      value: words(mode),
+      child: Pressable(
+        onTap: onTap,
+        builder: (context, hovered, pressed) => AnimatedScale(
+          scale: pressed ? .93 : 1,
+          duration: const Duration(milliseconds: 120),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+            padding: EdgeInsets.fromLTRB(on ? 7 : 10, 6, 10, 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              color: on ? tone.withValues(alpha: hovered ? .26 : .16) : VyseColors.ink.withValues(alpha: hovered ? .12 : .05),
+              border: Border.all(color: on ? tone.withValues(alpha: .6) : VyseColors.ink.withValues(alpha: .06)),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (icon != null) ...[Icon(icon, size: 14, color: tone), const SizedBox(width: 3)],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: on ? tone : (hovered ? VyseColors.text : VyseColors.textDim),
+                  decoration: mode == GenreMode.not ? TextDecoration.lineThrough : null,
+                  decorationColor: tone,
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// What a [GenreChip]'s taps do, for under a "Genres" heading.
+class GenreLegend extends StatelessWidget {
+  const GenreLegend({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget item(GenreMode m, String text) => Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(GenreChip.mark(m), size: 13, color: GenreChip.tone(m)),
+          const SizedBox(width: 2),
+          Text(text, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: GenreChip.tone(m))),
+        ]);
+    return Wrap(spacing: 10, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      Text(tvLook ? 'OK on a genre:' : 'Tap a genre:', style: TextStyle(fontSize: 11, color: VyseColors.textFaint)),
+      item(GenreMode.or, 'Any (OR)'),
+      item(GenreMode.and, 'Must have (AND)'),
+      item(GenreMode.not, 'Exclude (NOT)'),
+    ]);
+  }
+}
+
 class EmptyState extends StatelessWidget {
   const EmptyState({super.key, required this.icon, required this.title, required this.body, this.action});
   final IconData icon;
@@ -447,6 +545,9 @@ class NetImage extends StatelessWidget {
 
   static bool _wide(String url) => url.contains('ytimg.com/');
 
+  /// What a picture is asked for with, when its site wants something (a manga site's Referer).
+  static Map<String, String>? Function(String url)? headersFor;
+
   @override
   Widget build(BuildContext context) {
     final empty = ColoredBox(
@@ -459,6 +560,7 @@ class NetImage extends StatelessWidget {
       note(u, width);
       return CachedNetworkImage(
         imageUrl: u,
+        httpHeaders: headersFor?.call(u),
         fit: fit,
         memCacheWidth: width,
         fadeInDuration: const Duration(milliseconds: 300),

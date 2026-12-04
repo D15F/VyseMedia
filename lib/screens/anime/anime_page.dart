@@ -14,7 +14,7 @@ import '../../widgets/common.dart';
 import '../../widgets/voice_search.dart';
 import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
-import '../../widgets/section_chrome.dart' show NetImage;
+import '../../widgets/section_chrome.dart' show NetImage, GenreChip, GenreLegend;
 import '../details/details_page.dart' show openAnime, animeColor, airsIn;
 
 /// The Anime tab: AniList's catalogue with search and every filter AniList's own browse page has.
@@ -91,8 +91,22 @@ class _AnimePageState extends State<AnimePage> {
     _changed.value++;
   }
 
+  // With more any-of genres than AniList is asked a page each for, the any-ofs are checked here
+  // (genrePlan) and a page can come back too short to scroll, so nothing would ask for more:
+  // the next page comes by itself, a few at most.
+  var _fills = 0;
+  void _fill() {
+    if (!_sent.genrePlan.check || _loading || !_hasMore || _error != null || _fills >= 4) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _loading || !_scroll.hasClients || _scroll.position.extentAfter >= 1000) return;
+      _fills++;
+      _more();
+    });
+  }
+
   Future<void> _load() async {
     final gen = ++_generation;
+    _fills = 0;
     _loading = true;
     _reloading = _items.isNotEmpty;
     _error = null;
@@ -115,6 +129,7 @@ class _AnimePageState extends State<AnimePage> {
     }
     _loading = _reloading = false;
     _notify();
+    _fill();
   }
 
   Future<void> _more() async {
@@ -136,6 +151,7 @@ class _AnimePageState extends State<AnimePage> {
     }
     _loading = false;
     _notify();
+    _fill();
   }
 
   void _retry() {
@@ -809,9 +825,13 @@ class _ActiveFilters extends StatelessWidget {
   Widget build(BuildContext context) {
     final q = query;
     Set<String> minus(Set<String> s, String x) => {...s}..remove(x);
+    // (a genre's pill wears its chip's colour and mark: any of, must have, not)
+    final genrePills = <(String, AnimeQuery, GenreMode)>[
+      for (final g in q.genres) (g, q.withGenre(g, GenreMode.off), GenreMode.or),
+      for (final g in q.genresAnd) ('Must have $g', q.withGenre(g, GenreMode.off), GenreMode.and),
+      for (final g in q.genresNot) ('Not $g', q.withGenre(g, GenreMode.off), GenreMode.not),
+    ];
     final pills = <(String, AnimeQuery)>[
-      for (final g in q.genres) (g, q.copyWith(genres: minus(q.genres, g))),
-      for (final g in q.genresNot) ('Not $g', q.copyWith(genresNot: minus(q.genresNot, g))),
       for (final t in q.tags) (t, q.copyWith(tags: minus(q.tags, t))),
       for (final t in q.tagsNot) ('Not $t', q.copyWith(tagsNot: minus(q.tagsNot, t))),
       for (final f in q.formats) (animeFormats[f] ?? f, q.copyWith(formats: minus(q.formats, f))),
@@ -837,29 +857,34 @@ class _ActiveFilters extends StatelessWidget {
       duration: const Duration(milliseconds: 260),
       curve: Curves.easeOutCubic,
       alignment: Alignment.topLeft,
-      child: pills.isEmpty
+      child: pills.isEmpty && genrePills.isEmpty
           ? const SizedBox(width: double.infinity)
           : Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Wrap(spacing: 6, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
-                for (final (label, next) in pills)
+                for (final (label, next, mode) in [...genrePills, for (final (l, n) in pills) (l, n, GenreMode.off)])
                   Pressable(
                     key: ValueKey(label),
                     onTap: () => onChanged(next),
-                    builder: (context, hovered, _) => AnimatedContainer(
-                      duration: const Duration(milliseconds: 150),
-                      padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(14),
-                        color: VyseColors.accent.withValues(alpha: hovered ? .24 : .14),
-                        border: Border.all(color: VyseColors.accent.withValues(alpha: .35)),
-                      ),
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                        const SizedBox(width: 4),
-                        Icon(Icons.close_rounded, size: 14, color: VyseColors.textDim),
-                      ]),
-                    ),
+                    builder: (context, hovered, _) {
+                      final tint = mode == GenreMode.off ? VyseColors.accent : GenreChip.tone(mode);
+                      final mark = GenreChip.mark(mode);
+                      return AnimatedContainer(
+                        duration: const Duration(milliseconds: 150),
+                        padding: EdgeInsets.fromLTRB(mark == null ? 10 : 7, 5, 6, 5),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(14),
+                          color: tint.withValues(alpha: hovered ? .24 : .14),
+                          border: Border.all(color: tint.withValues(alpha: .35)),
+                        ),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          if (mark != null) ...[Icon(mark, size: 13, color: tint), const SizedBox(width: 3)],
+                          Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          const SizedBox(width: 4),
+                          Icon(Icons.close_rounded, size: 14, color: VyseColors.textDim),
+                        ]),
+                      );
+                    },
                   ),
                 Pressable(
                   onTap: () => onChanged(q.cleared()),
@@ -877,7 +902,8 @@ class _ActiveFilters extends StatelessWidget {
 
 // ───────────────────────── Filter panel ─────────────────────────
 
-/// Every AniList filter. Genres and tags take three taps: include, exclude, off.
+/// Every AniList filter. Genres take four taps (any of, must have, not, off), tags three
+/// (include, exclude, off).
 class _AnimeFilters extends StatefulWidget {
   const _AnimeFilters({required this.query, required this.onChanged});
   final AnimeQuery query;
@@ -936,31 +962,32 @@ class _AnimeFiltersState extends State<_AnimeFilters> {
 
   Set<String> _flip(Set<String> s, String x) => s.contains(x) ? ({...s}..remove(x)) : {...s, x};
 
-  /// off → include → exclude → off
-  void _cycle(String x, {required bool tag}) {
-    final inc = tag ? q.tags : q.genres, exc = tag ? q.tagsNot : q.genresNot;
+  /// A tag: off → include → exclude → off
+  void _cycle(String x) {
+    final inc = q.tags, exc = q.tagsNot;
     final (Set<String> i, Set<String> e) = inc.contains(x)
         ? ({...inc}..remove(x), {...exc, x})
         : (exc.contains(x) ? (inc, {...exc}..remove(x)) : ({...inc, x}, exc));
-    _set(tag ? q.copyWith(tags: i, tagsNot: e) : q.copyWith(genres: i, genresNot: e));
+    _set(q.copyWith(tags: i, tagsNot: e));
   }
 
-  int _state(String x, {required bool tag}) =>
-      (tag ? q.tags : q.genres).contains(x) ? 1 : ((tag ? q.tagsNot : q.genresNot).contains(x) ? 2 : 0);
+  int _state(String x) => q.tags.contains(x) ? 1 : (q.tagsNot.contains(x) ? 2 : 0);
 
   @override
   Widget build(BuildContext context) {
     final year = DateTime.now().year + 1;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const _Label('Genres', hint: 'Tap once to include, twice to exclude'),
+      const _Label('Genres'),
+      const GenreLegend(),
+      const SizedBox(height: 10),
       _Loaded<List<String>>(
         future: _genres,
         builder: (genres) => Wrap(spacing: 6, runSpacing: 6, children: [
           for (final g in genres)
-            if (_adult || !adultGenres.contains(g)) _TriChip(label: g, state: _state(g, tag: false), onTap: () => _cycle(g, tag: false)),
+            if (_adult || !adultGenres.contains(g)) GenreChip(label: g, mode: q.genreMode(g), onTap: () => _set(q.cycleGenre(g))),
         ]),
       ),
-      const _Label('Tags'),
+      const _Label('Tags', hint: 'Tap once to include, twice to exclude'),
       _Loaded<List<AnimeTag>>(
         future: _tags,
         builder: (tags) => ValueListenableBuilder<TextEditingValue>(
@@ -988,8 +1015,8 @@ class _AnimeFiltersState extends State<_AnimeFilters> {
               ),
               if (picked.isNotEmpty || matches.isNotEmpty) const SizedBox(height: 10),
               Wrap(spacing: 6, runSpacing: 6, children: [
-                for (final t in picked) _TriChip(label: t, state: _state(t, tag: true), onTap: () => _cycle(t, tag: true)),
-                for (final t in matches) _TriChip(label: t.name, state: 0, tooltip: t.description, onTap: () => _cycle(t.name, tag: true)),
+                for (final t in picked) _TriChip(label: t, state: _state(t), onTap: () => _cycle(t)),
+                for (final t in matches) _TriChip(label: t.name, state: 0, tooltip: t.description, onTap: () => _cycle(t.name)),
               ]),
               if (find.isNotEmpty && matches.isEmpty)
                 Padding(padding: EdgeInsets.only(top: 8), child: Text('No tag by that name', style: TextStyle(fontSize: 12, color: VyseColors.textFaint))),

@@ -18,6 +18,7 @@ import '../screens/music/music_ui.dart' show LikeButton, showAddToPlaylist;
 import 'common.dart';
 import 'media_rows.dart';
 import 'section_chrome.dart';
+import '../core/interface_scale.dart' show InterfaceScale;
 
 /// Square artwork with rounded corners.
 class Artwork extends StatelessWidget {
@@ -121,7 +122,7 @@ class TrackRow extends StatelessWidget {
       builder: (context, _) {
         final isCurrent = player.current?.id == track.id;
         return Pressable(
-          onTap: () => isCurrent ? player.toggle() : player.playQueue(queue, start: index),
+          onTap: () => isCurrent ? playOrShowCurrent() : playTracks(queue, start: index),
           // holding OK (or the Menu key) opens the menu a right click opens, over the row
           onLongPress: () {
             final box = context.findRenderObject() as RenderBox;
@@ -267,7 +268,7 @@ Future<void> showTrackMenu(BuildContext context, MusicTrack t, Offset at, {VoidC
       borderRadius: BorderRadius.circular(12),
       side: BorderSide(color: VyseColors.stroke),
     ),
-    position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+    position: RelativeRect.fromLTRB(InterfaceScale.inApp(at).dx, InterfaceScale.inApp(at).dy, InterfaceScale.inApp(at).dx, InterfaceScale.inApp(at).dy),
     items: [
       if (Rooms.mine.value != null && WatchParty.canControl) _item('room', Icons.groups_rounded, 'Play in my room'),
       _item('next', Icons.playlist_play_rounded, 'Play next'),
@@ -293,7 +294,7 @@ Future<void> showTrackMenu(BuildContext context, MusicTrack t, Offset at, {VoidC
       player.addToQueue(t);
       showToast(context, Text('Added to queue: ${t.title}', maxLines: 1, overflow: TextOverflow.ellipsis), icon: Icons.queue_music_rounded);
     case 'radio':
-      await player.startRadio(t);
+      await playSongs(() => player.startRadio(t));
     case 'like':
       MusicLibrary.setLiked(t, !liked);
       showToast(context, Text(liked ? 'Removed from Liked songs' : 'Added to Liked songs', maxLines: 1), icon: liked ? Icons.heart_broken_rounded : Icons.favorite_rounded);
@@ -335,7 +336,7 @@ class TrackCard extends StatelessWidget {
       listenable: player,
       builder: (context, _) {
         final current = player.current?.id == track.id;
-        void play() => current ? player.toggle() : player.playQueue(queue, start: index);
+        void play() => current ? playOrShowCurrent() : playTracks(queue, start: index);
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Flexible(
             child: AspectRatio(
@@ -459,10 +460,14 @@ class CoverTile extends StatelessWidget {
 
 /// Round amber play button.
 class PlayBubble extends StatelessWidget {
-  const PlayBubble({super.key, required this.onTap, this.size = 42, this.playing = false});
+  const PlayBubble({super.key, required this.onTap, this.size = 42, this.playing = false, this.loading = false});
   final VoidCallback onTap;
   final double size;
   final bool playing;
+
+  /// The song is being looked up or is filling up: a spinner in the button. The button itself
+  /// stays, so focus on it stays too.
+  final bool loading;
 
   @override
   Widget build(BuildContext context) => Pressable(
@@ -478,7 +483,9 @@ class PlayBubble extends StatelessWidget {
           gradient: LinearGradient(colors: [accentOf(context), accentHotOf(context)]),
           boxShadow: [BoxShadow(color: accentHotOf(context).withValues(alpha: .45), blurRadius: 18, offset: const Offset(0, 6))],
         ),
-        child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: onAccentOf(context), size: size * .55),
+        child: loading
+            ? Padding(padding: EdgeInsets.all(size * .3), child: CircularProgressIndicator(strokeWidth: 2.4, color: onAccentOf(context)))
+            : Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: onAccentOf(context), size: size * .55),
       ),
     ),
   );

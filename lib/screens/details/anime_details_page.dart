@@ -81,6 +81,29 @@ class _AnimeDetailsPageState extends State<AnimeDetailsPage> {
     names: _names,
   );
 
+  /// "Random episode": any episode out so far, played as the episode list plays one.
+  Future<void> _playRandom() async {
+    Anime? a;
+    (Season, ExplorerEpisode)? pick;
+    try {
+      // (the list is worked out from the full details: pressed before they are in, it waits)
+      a = await _details;
+      final eps = await _episodesOf(a);
+      final now = DateTime.now();
+      pick = await randomEpisode<ExplorerEpisode>(
+        [Season(0, 'Episodes', eps.length, null, null)],
+        (_) async => eps,
+        (e) => !(e.notOut ?? (e.aired?.isAfter(now) ?? false)),
+      );
+    } catch (_) {}
+    if (!mounted) return;
+    if (a == null || pick == null) {
+      showToast(context, const Text("Couldn't pick an episode", style: TextStyle(fontSize: 13)), icon: Icons.error_outline);
+      return;
+    }
+    _play(a, pick.$2.number);
+  }
+
   /// The episode the Play button plays, and what it says. The one you were part-way through
   /// ("Resume E5"); after one you finished, the next ("Play E6"), and the first again once the
   /// last one out was finished. Play used to resume the last episode recorded even when it was
@@ -133,8 +156,15 @@ class _AnimeDetailsPageState extends State<AnimeDetailsPage> {
                           // (what Play says follows what you watch: back from the player it is up to date)
                           child: ValueListenableBuilder<List<WatchEntry>>(
                             valueListenable: WatchProgress.entries,
-                            builder: (context, _, _) =>
-                                _AnimeHeader(anime: a, loaded: d != null, heroTag: widget.heroTag, playLabel: _carryOn(a).$2, onPlay: () => _play(a)),
+                            builder: (context, _, _) => _AnimeHeader(
+                              anime: a,
+                              loaded: d != null,
+                              heroTag: widget.heroTag,
+                              playLabel: _carryOn(a).$2,
+                              onPlay: () => _play(a),
+                              // a series with more than one episode out: one of them at random
+                              onRandom: a.isMovie || (a.aired ?? a.episodes ?? 0) < 2 ? null : _playRandom,
+                            ),
                           ),
                         ),
                         SizedBox(height: phone ? 28 : 34),
@@ -370,12 +400,13 @@ class _AnimeBackdrop extends StatelessWidget {
 // ───────────────────────── Header ─────────────────────────
 
 class _AnimeHeader extends StatelessWidget {
-  const _AnimeHeader({required this.anime, required this.loaded, required this.heroTag, required this.onPlay, this.playLabel = 'Play'});
+  const _AnimeHeader({required this.anime, required this.loaded, required this.heroTag, required this.onPlay, this.playLabel = 'Play', this.onRandom});
   final Anime anime;
   final bool loaded; // the full details are in (genres, description)
   final String? heroTag;
   final VoidCallback onPlay;
   final String playLabel;
+  final VoidCallback? onRandom;
 
   @override
   Widget build(BuildContext context) {
@@ -387,7 +418,7 @@ class _AnimeHeader extends StatelessWidget {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _AnimeTitleBlock(anime: anime),
             const SizedBox(height: 18),
-            _AnimeBody(anime: anime, loaded: loaded, onPlay: onPlay, playLabel: playLabel),
+            _AnimeBody(anime: anime, loaded: loaded, onPlay: onPlay, playLabel: playLabel, onRandom: onRandom),
           ]),
         ),
       );
@@ -400,7 +431,7 @@ class _AnimeHeader extends StatelessWidget {
         const SizedBox(height: 22),
         _AnimeTitleBlock(anime: anime, compact: true, centered: true),
         const SizedBox(height: 16),
-        _AnimeBody(anime: anime, loaded: loaded, onPlay: onPlay, playLabel: playLabel, compact: true, centered: true),
+        _AnimeBody(anime: anime, loaded: loaded, onPlay: onPlay, playLabel: playLabel, onRandom: onRandom, compact: true, centered: true),
       ],
     );
   }
@@ -562,11 +593,14 @@ class _AnimeGenreChip extends StatelessWidget {
 }
 
 class _AnimeBody extends StatelessWidget {
-  const _AnimeBody({required this.anime, required this.loaded, required this.onPlay, this.playLabel = 'Play', this.compact = false, this.centered = false});
+  const _AnimeBody({required this.anime, required this.loaded, required this.onPlay, this.playLabel = 'Play', this.onRandom, this.compact = false, this.centered = false});
   final Anime anime;
   final bool loaded;
   final VoidCallback onPlay;
   final String playLabel;
+
+  /// "Random episode" (null: not offered, a film or a single episode).
+  final VoidCallback? onRandom;
   final bool compact;
   final bool centered;
 
@@ -618,6 +652,7 @@ class _AnimeBody extends StatelessWidget {
                   seasons: [Season(0, 'Episodes', a.episodes ?? 0, null, null)],
                   episodes: (_) async => [for (final e in await AnimeEpisodeStore(a).season(0)) if (!e.upcoming) e.toMark()],
                 ),
+              if (onRandom != null) _RoundAction(icon: Icons.shuffle_rounded, tooltip: 'Random episode', onTap: onRandom!),
               _RoundAction(icon: Icons.open_in_new_rounded, tooltip: 'Open on AniList', onTap: () => _open(context, link)),
               _RoundAction(icon: Icons.groups_outlined, tooltip: 'Watch party', onTap: () => startWatchParty(context, a.media)),
             ],

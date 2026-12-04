@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show PathMetric;
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../../core/layout.dart';
 import '../../core/theme.dart';
 import '../../data/anime/anilist.dart';
+import '../../data/app_settings.dart';
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/playback/watch_progress.dart';
@@ -81,16 +83,29 @@ class EpisodeStore {
     return next.isEmpty ? null : next.first;
   }
 
+  /// The episode before [e]: the one before it in its season, else the last of the season
+  /// before (specials have none before them).
+  Future<EpisodeInfo?> before(PlayerEpisode e) async {
+    final eps = await season(e.season);
+    final i = eps.indexWhere((x) => x.number == e.number);
+    if (i > 0) return eps[i - 1];
+    if (e.season == 0) return null;
+    final earlier = (await seasons).where((s) => s.number > 0 && s.number < e.season).toList();
+    if (earlier.isEmpty) return null;
+    final prev = await season(earlier.last.number);
+    return prev.isEmpty ? null : prev.last;
+  }
+
   /// The episodes the panel lists out of a season's [all].
   List<EpisodeInfo> shown(List<EpisodeInfo> all, PlayerEpisode current) => all;
 }
 
-/// An anime's episodes (AniList's count, ani.zip's titles and stills) as one run, season 0. Long
-/// runs make a long list, so the panel shows the playing episode and the 25 after it.
+/// An anime's episodes (AniList's count, ani.zip's titles and stills) as one run, season 0. The
+/// panel lists all of them, from episode 1, and opens on the one playing (only the rows on
+/// screen are built, so a run of hundreds is fine).
 class AnimeEpisodeStore extends EpisodeStore {
   AnimeEpisodeStore(this.anime) : super(anime.media);
   final Anime anime;
-  static const ahead = 25;
 
   late final Future<List<EpisodeInfo>> _all = AnimeExtras.episodesOf(anime).then((list) => [
     for (final e in list)
@@ -104,10 +119,6 @@ class AnimeEpisodeStore extends EpisodeStore {
 
   @override
   Future<List<EpisodeInfo>> season(int n) => _all;
-
-  @override
-  List<EpisodeInfo> shown(List<EpisodeInfo> all, PlayerEpisode current) =>
-      [for (final e in all) if (e.number >= current.number && e.number <= current.number + ahead) e];
 }
 
 // ───────────────────────── Episodes panel ─────────────────────────
@@ -127,7 +138,6 @@ class EpisodesPanel extends StatefulWidget {
 class _EpisodesPanelState extends State<EpisodesPanel> {
   late int _season = widget.current.season;
   final _currentKey = GlobalKey();
-  String? _revealedFor; // scroll to the playing episode once per season / episode change
 
   @override
   void didUpdateWidget(EpisodesPanel old) {
@@ -137,11 +147,6 @@ class _EpisodesPanelState extends State<EpisodesPanel> {
     }
   }
 
-  /// Bring the playing episode into view once its list has laid out.
-  void _reveal() => WidgetsBinding.instance.addPostFrameCallback((_) {
-    final ctx = _currentKey.currentContext;
-    if (ctx != null && ctx.mounted) Scrollable.ensureVisible(ctx, alignment: .25, duration: const Duration(milliseconds: 380), curve: MenuInk.ease);
-  });
 
   bool _seen(EpisodeInfo e) => WatchProgress.isSeen(widget.store.show, season: e.season, episode: e.number);
 
@@ -282,7 +287,8 @@ class _EpisodesPanelState extends State<EpisodesPanel> {
           count: eps.length,
           itemCount: eps.length,
           itemExtent: _tvRow,
-          startAt: at,
+          // (the one before it above it: Up goes back through the season from there)
+          startAt: at - 1,
           itemBuilder: (context, i) {
             final e = eps[i];
             final playing = e.season == widget.current.season && e.number == widget.current.number;
@@ -393,10 +399,9 @@ class _EpisodesPanelState extends State<EpisodesPanel> {
                       final at = eps.indexWhere((e) => e.season == widget.current.season && e.number == widget.current.number);
                       final start = at < 0 ? null : (at + 1 < eps.length && !eps[at + 1].upcoming ? eps[at + 1] : (at > 0 ? eps[at - 1] : null));
                       final k = '$_season/${widget.current.season}/${widget.current.number}';
-                      if (_revealedFor != k) {
-                        _revealedFor = k;
-                        _reveal();
-                      }
+                      // (a row is its picture, 16:9, and the room round it: see _EpisodeRow)
+                      final thumb = short ? 100.0 : (compact ? 116.0 : 148.0);
+                      final extent = thumb * 9 / 16 + (short ? 12 : 16) + (short ? 2 : 4);
                       return EdgeFade(
                         shader: (r) => LinearGradient(
                           begin: Alignment.topCenter,
@@ -406,22 +411,30 @@ class _EpisodesPanelState extends State<EpisodesPanel> {
                         ).createShader(r),
                         child: ValueListenableBuilder<List<WatchEntry>>(
                           valueListenable: WatchProgress.entries,
-                          builder: (context, _, _) => ListView(
+                          builder: (context, _, _) => _EpisodeList(
+                            // (a new list, at its place, for another season or episode)
+                            key: ValueKey(k),
                             padding: EdgeInsets.only(top: short ? 4 : 6, bottom: (short ? 14 : 30) + safe.bottom),
-                            children: [
-                              for (final e in eps)
-                                _EpisodeRow(
-                                  key: e.season == widget.current.season && e.number == widget.current.number ? _currentKey : null,
-                                  episode: e,
-                                  compact: compact,
-                                  short: short,
-                                  playing: e.season == widget.current.season && e.number == widget.current.number,
-                                  start: identical(e, start),
-                                  onTap: () => widget.onPick(e),
-                                  seen: _seen(e),
-                                  onMark: e.upcoming ? null : () => _mark(e),
-                                ),
-                            ],
+                            extent: extent,
+                            count: eps.length,
+                            // the one before the playing episode at the top: the playing one
+                            // shows, and Up goes on back through the earlier ones from there
+                            startAt: at - 1,
+                            itemBuilder: (context, i) {
+                              final e = eps[i];
+                              final playing = e.season == widget.current.season && e.number == widget.current.number;
+                              return _EpisodeRow(
+                                key: playing ? _currentKey : null,
+                                episode: e,
+                                compact: compact,
+                                short: short,
+                                playing: playing,
+                                start: identical(e, start),
+                                onTap: () => widget.onPick(e),
+                                seen: _seen(e),
+                                onMark: e.upcoming ? null : () => _mark(e),
+                              );
+                            },
                           ),
                         ),
                       );
@@ -434,6 +447,39 @@ class _EpisodesPanelState extends State<EpisodesPanel> {
         ),
       );
     },
+  );
+}
+
+/// The panel's list of episodes: rows of one height, built as they scroll into view (an anime
+/// can run to hundreds), opening with row [startAt] at its top.
+class _EpisodeList extends StatefulWidget {
+  const _EpisodeList({super.key, required this.padding, required this.extent, required this.count, required this.startAt, required this.itemBuilder});
+  final EdgeInsets padding;
+  final double extent;
+  final int count;
+  final int startAt;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  State<_EpisodeList> createState() => _EpisodeListState();
+}
+
+class _EpisodeListState extends State<_EpisodeList> {
+  late final _scroll = ScrollController(initialScrollOffset: math.max(0, widget.startAt) * widget.extent);
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView.builder(
+    controller: _scroll,
+    padding: widget.padding,
+    itemExtent: widget.extent,
+    itemCount: widget.count,
+    itemBuilder: widget.itemBuilder,
   );
 }
 
@@ -630,8 +676,9 @@ class _EpisodeRow extends StatelessWidget {
 // ───────────────────────── Up next ─────────────────────────
 
 /// How long Up next waits at the end of an episode, with Auto next on, before the next one plays
-/// by itself (the card, and the small window's pill). Three seconds was too quick to react to.
-const upNextWait = Duration(seconds: 10);
+/// by itself (the card, and the small window's pill): Settings > Playback > Episodes, 5 to 60
+/// seconds, 10 to start with. Three seconds was too quick to react to.
+Duration get upNextWait => Duration(seconds: AppSettings.autoNextSeconds.value.clamp(5, 60));
 
 /// "Up next" card. With autoplay on, a light runs round its edge for [countdown] and then the
 /// next episode starts; clicking plays it now, × dismisses it. With autoplay off it just waits.
@@ -643,8 +690,8 @@ class UpNextCard extends StatefulWidget {
     required this.onPlay,
     required this.onDismiss,
     this.compact = false,
-    this.countdown = upNextWait,
-  });
+    Duration? countdown,
+  }) : countdown = countdown ?? const Duration(seconds: 10);
   final EpisodeInfo episode;
   final bool auto;
   final bool compact;

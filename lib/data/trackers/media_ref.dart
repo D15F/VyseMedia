@@ -12,6 +12,7 @@ class MediaRef {
     required this.title,
     this.year,
     this.tmdb,
+    this.imdb,
     this.anilist,
     this.mal,
     this.season,
@@ -24,6 +25,7 @@ class MediaRef {
   final String title;
   final int? year;
   final int? tmdb; // films and shows
+  final String? imdb; // a metadata addon's title known by its IMDb id ("tt0944947")
   final int? anilist; // anime
   final int? mal;
   final int? season; // shows (TMDB numbering)
@@ -33,14 +35,25 @@ class MediaRef {
   /// This exact episode (or the film).
   String get itemKey => '$key/${season ?? ''}/${episode ?? ''}';
 
+  /// An addon title's IMDb id, which Trakt and Simkl both know titles by.
+  static String? _imdbOf(Media media) {
+    final own = media.addonId;
+    return own != null && RegExp(r'^tt\d+$').hasMatch(own) ? own : null;
+  }
+
+  /// Whether the services can tell which title [media] is: a TMDB title, an addon title matched
+  /// to TMDB, or one known by its IMDb id.
+  static bool known(Media media) => media.anime || media.tmdbKnown || _imdbOf(media) != null;
+
   /// What the player is playing: an anime from AniList when [anime] is given (or [media] is
   /// one), else a TMDB film, or a TMDB show's episode (null without one). A title from a
-  /// metadata addon counts only once it is matched to TMDB (null before), and an episode of one
-  /// only where its addon numbers episodes as TMDB does (IMDb's and TMDB's own ids; not Kitsu's).
+  /// metadata addon counts once it is matched to TMDB or goes by an IMDb id (null otherwise),
+  /// and an episode of one only where its addon numbers episodes as TMDB does (IMDb's and
+  /// TMDB's own ids; not Kitsu's).
   static MediaRef? playing(Media media, {Anime? anime, int? season, int? episode}) {
     if (anime == null && media.isAddon) {
       final own = media.addonId!;
-      if (!media.tmdbKnown || (media.isTv && !own.startsWith('tt') && !own.startsWith('tmdb:'))) return null;
+      if (!known(media) || (media.isTv && !own.startsWith('tt') && !own.startsWith('tmdb:'))) return null;
     }
     if (anime != null || media.anime) {
       final n = episode ?? (anime?.isMovie ?? !media.isTv ? 1 : null);
@@ -62,7 +75,8 @@ class MediaRef {
       key: media.key,
       title: media.title,
       year: int.tryParse(media.year ?? ''),
-      tmdb: media.id,
+      tmdb: media.tmdbKnown ? media.id : null,
+      imdb: _imdbOf(media),
       season: media.isTv ? season : null,
       episode: media.isTv ? episode : null,
     );
@@ -75,6 +89,7 @@ class MediaRef {
     title: media.title,
     year: int.tryParse(media.year ?? ''),
     tmdb: media.anime || !media.tmdbKnown ? null : media.id,
+    imdb: media.anime ? null : _imdbOf(media),
     anilist: media.anime ? media.id : null,
   );
 
@@ -84,6 +99,7 @@ class MediaRef {
     't': title,
     'y': ?year,
     'tmdb': ?tmdb,
+    'imdb': ?imdb,
     'al': ?anilist,
     'mal': ?mal,
     's': ?season,
@@ -101,6 +117,7 @@ class MediaRef {
         title: '${j['t'] ?? ''}',
         year: i('y'),
         tmdb: i('tmdb'),
+        imdb: j['imdb'] is String ? j['imdb'] as String : null,
         anilist: i('al'),
         mal: i('mal'),
         season: i('s'),
