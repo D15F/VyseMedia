@@ -542,8 +542,17 @@ class _AssignFoldersDialogState extends State<_AssignFoldersDialog> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
               children: [
+                if (MangaFavorites.has(widget.manga))
+                  TextButton(
+                    style: TextButton.styleFrom(foregroundColor: VyseColors.alert),
+                    onPressed: () async {
+                      await MangaFavorites.removeFromLibrary(widget.manga.id);
+                      if (context.mounted) Navigator.pop(context);
+                    },
+                    child: const Text('Remove'),
+                  ),
+                const Spacer(),
                 TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
                 const SizedBox(width: 8),
                 FilledButton(

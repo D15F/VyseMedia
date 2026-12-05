@@ -294,13 +294,13 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
                             : 'Start reading',
                 onTap: order.isEmpty ? () {} : () => resume ? _read(order, at, page: startPage) : _read(order, 0),
               ),
-              ValueListenableBuilder<List<Manga>>(
-                valueListenable: MangaFavorites.items,
-                builder: (context, _, _) {
-                  final on = MangaFavorites.has(m);
+              ListenableBuilder(
+                listenable: Listenable.merge([MangaFavorites.items, MangaFavorites.revision]),
+                builder: (context, _) {
+                  final on = MangaFavorites.isFavorite(m);
                   return PillButton(
-                    icon: on ? Icons.check_rounded : Icons.add_rounded,
-                    label: on ? 'In Favorites' : 'Favorite',
+                    icon: on ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                    label: on ? 'Favorited' : 'Favorite',
                     onTap: () => MangaFavorites.toggle(m),
                   );
                 },

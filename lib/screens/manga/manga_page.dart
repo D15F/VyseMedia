@@ -583,9 +583,10 @@ class _FavoritesShelf extends StatelessWidget {
   final double coverW;
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<List<Manga>>(
-        valueListenable: MangaFavorites.items,
-        builder: (context, favs, _) {
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([MangaFavorites.items, MangaFavorites.revision]),
+        builder: (context, _) {
+          final favs = MangaFavorites.favorites;
           if (favs.isEmpty) return const SizedBox.shrink();
           return Shelf<Object>(
             key: ValueKey('favs/${favs.length}/${favs.first.id}'),

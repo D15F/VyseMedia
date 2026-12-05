@@ -43,6 +43,8 @@ class _MangaLibraryPageState extends State<MangaLibraryPage> {
   final _scroll = ScrollController();
   final _searchCtrl = TextEditingController();
 
+  static const _favoritesTabId = '__favorites__';
+
   late String? _activeFolder = widget.initialFolderId;
   String _query = '';
   _LibrarySort _sort = _LibrarySort.recent;
@@ -143,17 +145,22 @@ class _MangaLibraryPageState extends State<MangaLibraryPage> {
             ]),
             builder: (context, _) {
               final allFavs = MangaFavorites.items.value;
+              final likedFavs = MangaFavorites.favorites;
               final folders = MangaFolders.items.value;
 
               // Ensure _activeFolder falls back to All if the selected folder was deleted
               final selectedFolder = _activeFolder == null || _activeFolder!.isEmpty
                   ? _activeFolder
-                  : (folders.any((f) => f.id == _activeFolder) ? _activeFolder : null);
+                  : _activeFolder == _favoritesTabId
+                      ? (likedFavs.isNotEmpty ? _favoritesTabId : null)
+                      : (folders.any((f) => f.id == _activeFolder) ? _activeFolder : null);
 
               final uncategorized = MangaFolders.seriesIn('');
               final showUncategorizedTab = folders.isNotEmpty && uncategorized.isNotEmpty;
               final effectiveFolder = selectedFolder == '' && !showUncategorizedTab ? null : selectedFolder;
-              final inTab = MangaFolders.seriesIn(effectiveFolder);
+              final inTab = effectiveFolder == _favoritesTabId
+                  ? likedFavs
+                  : MangaFolders.seriesIn(effectiveFolder);
 
               final subtitle = allFavs.isEmpty && folders.isEmpty
                   ? 'Save series or import a Mihon / Tachiyomi backup'
@@ -174,6 +181,8 @@ class _MangaLibraryPageState extends State<MangaLibraryPage> {
 
                   final tabs = <({String? id, String label, IconData? icon})>[
                     (id: null, label: 'All · ${allFavs.length}', icon: null),
+                    if (likedFavs.isNotEmpty)
+                      (id: _favoritesTabId, label: 'Favorites · ${likedFavs.length}', icon: Icons.favorite_rounded),
                     for (final f in folders)
                       (
                         id: f.id,

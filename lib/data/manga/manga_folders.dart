@@ -450,6 +450,7 @@ abstract final class MihonBackupService {
           MangaEntryMeta(
             folders: folderIds,
             folderNames: folderNames,
+            favorite: false,
             addedAt: bm.dateAdded > 0 ? bm.dateAdded : now,
             updatedAt: now,
           ),

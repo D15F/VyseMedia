@@ -147,6 +147,7 @@ class MangaEntryMeta {
     this.folders = const [],
     this.folderNames = const [],
     this.linked,
+    this.favorite = true,
     this.addedAt = 0,
     this.updatedAt = 0,
   });
@@ -154,6 +155,10 @@ class MangaEntryMeta {
   final List<String> folders;
   final List<String> folderNames;
   final Manga? linked;
+
+  /// Whether this series is explicitly marked ♥ Favorite (shown on the Manga home Favorites shelf).
+  /// Imported Mihon/Tachiyomi entries default to `false` (in Library & Folders, not auto-favorited).
+  final bool favorite;
   final int addedAt;
   final int updatedAt;
 
@@ -162,6 +167,7 @@ class MangaEntryMeta {
     List<String>? folderNames,
     Manga? linked,
     bool clearLinked = false,
+    bool? favorite,
     int? addedAt,
     int? updatedAt,
   }) =>
@@ -169,6 +175,7 @@ class MangaEntryMeta {
         folders: folders ?? this.folders,
         folderNames: folderNames ?? this.folderNames,
         linked: clearLinked ? null : (linked ?? this.linked),
+        favorite: favorite ?? this.favorite,
         addedAt: addedAt ?? this.addedAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );
@@ -185,6 +192,7 @@ class MangaEntryMeta {
       folders: [for (final f in (j['folders'] as List?) ?? const []) if ('$f'.isNotEmpty) '$f'],
       folderNames: [for (final f in (j['folderNames'] as List?) ?? const []) if ('$f'.trim().isNotEmpty) '$f'.trim()],
       linked: linked,
+      favorite: j['fav'] != false,
       addedAt: (j['addedAt'] as num?)?.toInt() ?? 0,
       updatedAt: (j['u'] as num?)?.toInt() ?? 0,
     );
@@ -192,6 +200,7 @@ class MangaEntryMeta {
 
   Map<String, dynamic> attachTo(Manga m) => {
         ...m.toJson(),
+        if (!favorite) 'fav': false,
         if (folders.isNotEmpty) 'folders': folders,
         if (folderNames.isNotEmpty) 'folderNames': folderNames,
         if (linked != null) 'linked': linked!.toJson(),
@@ -264,7 +273,14 @@ class MangaFavorites {
     revision.value++;
   }
 
+  /// Whether [m] is in your saved Library (either favorited, in a folder, or imported).
   static bool has(Manga m) => items.value.any((f) => f.id == m.id);
+
+  /// Whether [m] is explicitly marked ♥ Favorite.
+  static bool isFavorite(Manga m) => has(m) && (_meta[m.id]?.favorite ?? true);
+
+  /// Only the series explicitly marked ♥ Favorite (for the Manga home Favorites shelf).
+  static List<Manga> get favorites => [for (final m in items.value) if (isFavorite(m)) m];
 
   static MangaEntryMeta metaOf(String id) => _meta[id] ?? const MangaEntryMeta();
 
@@ -294,17 +310,36 @@ class MangaFavorites {
   static Future<void> toggle(Manga m) async {
     await load();
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (has(m)) {
-      items.value = items.value.where((f) => f.id != m.id).toList();
-      _meta.remove(m.id);
+    if (isFavorite(m)) {
+      final cur = _meta[m.id];
+      final keepInLibrary = (cur != null && cur.folders.isNotEmpty) || m.id.startsWith('mihon:');
+      if (keepInLibrary) {
+        _meta[m.id] = (cur ?? const MangaEntryMeta()).copyWith(favorite: false, updatedAt: now);
+      } else {
+        items.value = items.value.where((f) => f.id != m.id).toList();
+        _meta.remove(m.id);
+      }
+    } else if (has(m)) {
+      _meta[m.id] = (_meta[m.id] ?? const MangaEntryMeta()).copyWith(favorite: true, updatedAt: now);
     } else {
       _meta[m.id] = (_meta[m.id] ?? const MangaEntryMeta()).copyWith(
+        favorite: true,
         addedAt: _meta[m.id]?.addedAt != null && _meta[m.id]!.addedAt > 0 ? _meta[m.id]!.addedAt : now,
         updatedAt: now,
         linked: _standaloneLinked[m.id],
       );
       items.value = [m, ...items.value];
     }
+    revision.value++;
+    await _persist();
+  }
+
+  /// Removes [id] completely from the Library (all folders and Favorites).
+  static Future<void> removeFromLibrary(String id) async {
+    await load();
+    if (!items.value.any((f) => f.id == id)) return;
+    items.value = items.value.where((f) => f.id != id).toList();
+    _meta.remove(id);
     revision.value++;
     await _persist();
   }
@@ -340,21 +375,23 @@ class MangaFavorites {
     await _persist();
   }
 
-  /// Assigns [m] to [folderIds] (adding [m] to the library if it wasn't saved yet when
-  /// [folderIds] is non-empty).
+  /// Assigns [m] to [folderIds] (adding [m] to the library without auto-favoriting when [m]
+  /// wasn't saved yet and [folderIds] is non-empty).
   static Future<void> setFolders(Manga m, List<String> folderIds, {List<String>? folderNames}) async {
     await load();
     final clean = folderIds.where((f) => f.isNotEmpty).toSet().toList();
-    if (!has(m) && clean.isEmpty) return;
+    final alreadyIn = has(m);
+    if (!alreadyIn && clean.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    final prev = _meta[m.id] ?? const MangaEntryMeta();
-    _meta[m.id] = prev.copyWith(
+    final prev = _meta[m.id];
+    _meta[m.id] = (prev ?? const MangaEntryMeta(favorite: false)).copyWith(
       folders: clean,
       folderNames: folderNames ?? const [],
-      addedAt: prev.addedAt > 0 ? prev.addedAt : now,
+      favorite: alreadyIn ? (prev?.favorite ?? true) : false,
+      addedAt: prev != null && prev.addedAt > 0 ? prev.addedAt : now,
       updatedAt: now,
     );
-    if (!has(m)) {
+    if (!alreadyIn) {
       items.value = [m, ...items.value];
     }
     revision.value++;
@@ -425,6 +462,7 @@ class MangaFavorites {
         folders: mergedFolders,
         folderNames: mergedNames,
         linked: meta.linked ?? prev?.linked ?? _standaloneLinked[m.id],
+        favorite: prev != null ? (prev.favorite || meta.favorite) : meta.favorite,
         addedAt: prev != null && prev.addedAt > 0 ? prev.addedAt : meta.addedAt,
         updatedAt: math.max(prev?.updatedAt ?? 0, meta.updatedAt),
       );

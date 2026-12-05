@@ -207,11 +207,25 @@ void main() {
       expect(res.foldersImported, 2);
       expect(MangaFolders.items.value.map((f) => f.name).toList(), ['Reading', 'Manhwa']);
       expect(MangaFavorites.items.value, hasLength(2));
+      // Imported Mihon titles enter Library & Folders without being auto-favorited
+      expect(MangaFavorites.favorites, isEmpty);
 
       final readingFolder = MangaFolders.byName('Reading')!;
       final manhwaFolder = MangaFolders.byName('Manhwa')!;
       expect(MangaFolders.seriesIn(readingFolder.id).map((m) => m.title).toSet(), {'Vinland Saga', 'Omniscient Reader'});
       expect(MangaFolders.seriesIn(manhwaFolder.id).map((m) => m.title).toList(), ['Omniscient Reader']);
+
+      // Explicitly favoriting one series sets isFavorite without affecting folders, and unfavoriting keeps it in Library
+      final vinlandInitial = MangaFavorites.findMatching(title: 'Vinland Saga')!;
+      expect(MangaFavorites.isFavorite(vinlandInitial), isFalse);
+      await MangaFavorites.toggle(vinlandInitial);
+      expect(MangaFavorites.isFavorite(vinlandInitial), isTrue);
+      expect(MangaFavorites.favorites.map((m) => m.title).toList(), ['Vinland Saga']);
+      await MangaFavorites.toggle(vinlandInitial);
+      expect(MangaFavorites.isFavorite(vinlandInitial), isFalse);
+      expect(MangaFavorites.has(vinlandInitial), isTrue, reason: 'unfavoriting keeps series in its Library folders');
+      // Re-favorite so we also verify re-import preserves explicit favorites
+      await MangaFavorites.toggle(vinlandInitial);
 
       // Re-importing with further progress merges without creating duplicates
       final updatedBytes = MihonBackup.encode(
@@ -232,6 +246,7 @@ void main() {
       );
       await MihonBackupService.apply(await MihonBackupService.plan(updatedBytes));
       expect(MangaFavorites.items.value, hasLength(2), reason: 'merged by normalised title without duplicating');
+      expect(MangaFavorites.isFavorite(vinlandInitial), isTrue, reason: 're-import preserves explicit favorite mark');
 
       final vinland = MangaFavorites.findMatching(title: 'Vinland Saga')!;
       final vinlandProg = (await MangaHistory.forManga(vinland))!;

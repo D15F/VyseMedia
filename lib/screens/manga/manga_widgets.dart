@@ -53,7 +53,7 @@ class MangaCard extends StatelessWidget {
                 color: Colors.black.withValues(alpha: hovered ? 0 : .08),
               ),
             ),
-            if (MangaFavorites.has(manga))
+            if (MangaFavorites.isFavorite(manga))
               Positioned(
                 top: 6,
                 right: 6,
