@@ -13,7 +13,7 @@ import 'dart:typed_data';
 
 import '../../models/manga/manga.dart';
 import '../../models/manga/manga_chapter.dart';
-import 'manga_library.dart' show chapterNumber;
+import 'manga_library.dart' as manga_lib show chapterNumber;
 
 /// Status codes used by Tachiyomi / Mihon's SManga model.
 String? mihonStatusLabel(int? code) => switch (code) {
@@ -93,7 +93,7 @@ class MihonBackupChapter {
 
   static double? chapterNumberFromName(String raw) {
     if (raw.trim().isEmpty) return null;
-    return chapterNumber(MangaChapter.fromRaw('', raw, ''));
+    return manga_lib.chapterNumber(MangaChapter.fromRaw('', raw, ''));
   }
 }
 

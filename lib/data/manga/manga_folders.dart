@@ -98,14 +98,16 @@ abstract final class MangaFolders {
       final parsed = <MangaFolder>[];
       if (decoded is List) {
         for (final x in decoded) {
-          if (x is Map && MangaFolder.fromJson(Map<String, dynamic>.from(x)) case final f?) {
-            parsed.add(f);
+          if (x is Map) {
+            final f = MangaFolder.fromJson(Map<String, dynamic>.from(x));
+            if (f != null) parsed.add(f);
           }
         }
       } else if (decoded is Map) {
         for (final v in decoded.values) {
-          if (v is Map && MangaFolder.fromJson(Map<String, dynamic>.from(v)) case final f?) {
-            parsed.add(f);
+          if (v is Map) {
+            final f = MangaFolder.fromJson(Map<String, dynamic>.from(v));
+            if (f != null) parsed.add(f);
           }
         }
       }
