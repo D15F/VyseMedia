@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
+import '../../data/manga/manga_folders.dart';
 import '../../data/manga/manga_library.dart';
 import '../../data/manga/plugin_comics.dart';
 import '../../data/manga/sites/manga_site.dart';
@@ -20,6 +21,7 @@ import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
 import 'manga_details_page.dart';
+import 'manga_library_page.dart';
 import 'manga_reader_page.dart';
 import 'manga_sources_page.dart';
 
@@ -72,6 +74,7 @@ class _MangaPageState extends State<MangaPage> {
   void initState() {
     super.initState();
     MangaFavorites.load();
+    MangaFolders.load();
     MangaSites.load();
     if (_query.isNotEmpty) _text.text = _query;
     _text.addListener(_onTyped);
@@ -268,8 +271,26 @@ class _MangaPageState extends State<MangaPage> {
                       : _tag == null
                       ? 'Read series, one chapter at a time'
                       : 'Manga tagged $_tag',
-                  trailing: _home
-                      ? PillButton(label: 'Sources', icon: Icons.travel_explore_rounded, onTap: () => openMangaSources(context))
+                  trailing: _home && !phone
+                      ? Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            PillButton(
+                              label: 'Sources',
+                              icon: Icons.travel_explore_rounded,
+                              onTap: () => openMangaSources(context),
+                            ),
+                            ValueListenableBuilder<List<Manga>>(
+                              valueListenable: MangaFavorites.items,
+                              builder: (context, favs, _) => PillButton(
+                                label: favs.isEmpty ? 'Library' : 'Library · ${favs.length}',
+                                icon: Icons.collections_bookmark_rounded,
+                                onTap: () => openMangaLibrary(context),
+                              ),
+                            ),
+                          ],
+                        )
                       : site != null
                       ? ValueListenableBuilder<List<String>>(
                           valueListenable: MangaSites.pinned,
@@ -283,6 +304,31 @@ class _MangaPageState extends State<MangaPage> {
                 ),
               ),
             ),
+            if (_home && phone)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
+                sliver: SliverToBoxAdapter(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ValueListenableBuilder<List<Manga>>(
+                        valueListenable: MangaFavorites.items,
+                        builder: (context, favs, _) => PillButton(
+                          label: favs.isEmpty ? 'Library' : 'Library · ${favs.length}',
+                          icon: Icons.collections_bookmark_rounded,
+                          onTap: () => openMangaLibrary(context),
+                        ),
+                      ),
+                      PillButton(
+                        label: 'Sources',
+                        icon: Icons.travel_explore_rounded,
+                        onTap: () => openMangaSources(context),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             if (site != null ? site.searchable : (source == null || source.search != null))
             SliverPadding(
               padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
@@ -541,16 +587,20 @@ class _FavoritesShelf extends StatelessWidget {
         valueListenable: MangaFavorites.items,
         builder: (context, favs, _) {
           if (favs.isEmpty) return const SizedBox.shrink();
-          return Shelf<Manga>(
+          return Shelf<Object>(
             key: ValueKey('favs/${favs.length}/${favs.first.id}'),
             title: 'Favorites',
-            load: () async => favs,
+            load: () async => favs.length > 19 ? <Object>[...favs.take(19), 'all'] : <Object>[...favs],
             itemWidth: coverW,
             itemHeight: coverW * 1.5 + 38,
-            maxItems: 60,
-            itemBuilder: (context, m, _) {
-              final tag = 'manga/favs/${m.id}';
-              return MangaCard(manga: m, heroTag: tag, onTap: () => openManga(context, m, heroTag: tag));
+            maxItems: 20,
+            itemBuilder: (context, item, _) => switch (item) {
+              final Manga m => MangaCard(
+                manga: m,
+                heroTag: 'manga/favs/${m.id}',
+                onTap: () => openManga(context, m, heroTag: 'manga/favs/${m.id}'),
+              ),
+              _ => _SeeAll(open: () => const MangaLibraryPage(), width: coverW, height: coverW * 1.5),
             },
           );
         },

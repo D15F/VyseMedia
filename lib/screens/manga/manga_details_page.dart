@@ -8,7 +8,9 @@ import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
 import '../../core/lean.dart';
+import '../../data/manga/manga_folders.dart';
 import '../../data/manga/manga_library.dart';
+import '../../data/manga/manga_source_match.dart';
 import '../../core/nav_sections.dart' show NavLayout;
 import '../../data/downloads/downloads.dart' show DownloadKind, DownloadState, Downloads;
 import '../../data/manga/plugin_comics.dart';
@@ -24,6 +26,7 @@ import '../../widgets/section_chrome.dart';
 import 'manga_page.dart';
 import 'manga_download_page.dart';
 import 'manga_reader_page.dart';
+import 'manga_source_picker.dart';
 
 /// A series, built like the movie Details page: the cover blown up and blurred as a full-screen
 /// backdrop, cover + facts + actions over it, then every chapter as a grid of flat tiles.
@@ -50,23 +53,72 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
   @override
   void initState() {
     super.initState();
+    MangaFavorites.load();
+    MangaFolders.load();
     MangaHistory.revision.addListener(_refreshProgress);
+    MangaFavorites.revision.addListener(_onLibraryChanged);
     Downloads.instance.addListener(_onDownloads);
     Downloads.instance.initialize().then((_) => _onDownloads());
-    if (PluginComics.isPlugin(widget.manga.id)) {
-      PluginComics.series(widget.manga).then((x) {
-        if (mounted) setState(() => _m = x.manga);
+    _refreshSourceDetails();
+  }
+
+  String? _lastFetchedTargetId;
+
+  void _refreshSourceDetails() {
+    final target = MangaFavorites.linkedOf(widget.manga.id) ?? widget.manga;
+    if (MangaSourceMatch.isImported(target.id) || _lastFetchedTargetId == target.id) return;
+    _lastFetchedTargetId = target.id;
+    if (PluginComics.isPlugin(target.id)) {
+      PluginComics.series(target).then((x) {
+        if (mounted) setState(() => _m = _enrich(_m, x.manga));
       }, onError: (Object _) {});
-    } else if (MangaSites.isSite(widget.manga.id)) {
-      SiteComics.series(widget.manga).then((x) {
-        if (mounted) setState(() => _m = x.manga);
+    } else if (MangaSites.isSite(target.id)) {
+      SiteComics.series(target).then((x) {
+        if (mounted) setState(() => _m = _enrich(_m, x.manga));
+      }, onError: (Object _) {});
+    } else if (_m.cover == null || (_m.synopsis?.isEmpty ?? true)) {
+      mangaService.getSeriesDetail(target.id).then((detail) {
+        if (mounted) setState(() => _m = _enrich(_m, detail));
       }, onError: (Object _) {});
     }
+  }
+
+  Manga _enrich(Manga base, Manga detail) => Manga(
+        id: base.id,
+        title: base.title.isNotEmpty ? base.title : detail.title,
+        coverSmall: base.coverSmall ?? detail.coverSmall ?? detail.coverNormal,
+        coverNormal: base.coverNormal ?? detail.coverNormal ?? detail.coverSmall,
+        type: (base.type?.isNotEmpty ?? false) ? base.type : detail.type,
+        status: (base.status?.isNotEmpty ?? false) ? base.status : detail.status,
+        year: (base.year?.isNotEmpty ?? false) ? base.year : detail.year,
+        author: (base.author?.isNotEmpty ?? false) ? base.author : detail.author,
+        tags: base.tags.isNotEmpty ? base.tags : detail.tags,
+        synopsis: (base.synopsis?.isNotEmpty ?? false) ? base.synopsis : detail.synopsis,
+        url: base.url,
+      );
+
+  void _onLibraryChanged() {
+    if (!mounted) return;
+    final updated = MangaFavorites.items.value.where((x) => x.id == m.id).firstOrNull;
+    setState(() {
+      if (updated != null) _m = _enrich(_m, updated);
+    });
+    _refreshSourceDetails();
+  }
+
+  Future<void> _switchSource() async {
+    final changed = await openMangaSourcePicker(context, m);
+    if (!changed || !mounted) return;
+    setState(() {
+      _chapters = chaptersOf(m);
+    });
+    _refreshSourceDetails();
   }
 
   @override
   void dispose() {
     MangaHistory.revision.removeListener(_refreshProgress);
+    MangaFavorites.revision.removeListener(_onLibraryChanged);
     Downloads.instance.removeListener(_onDownloads);
     _scroll.dispose();
     super.dispose();
@@ -165,7 +217,13 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
 
   Widget _info() {
     final phone = Layout.isPhone(context);
-    final meta = [m.type, m.year, m.status].nonNulls.where((s) => s.isNotEmpty).toList();
+    final srcLabel = MangaSourceMatch.sourceLabelOf(m);
+    final meta = [
+      m.type,
+      m.year,
+      m.status,
+      if (srcLabel != 'Unmatched') srcLabel,
+    ].nonNulls.where((s) => s.isNotEmpty).toList();
     final synopsis = m.synopsis?.trim() ?? '';
     return FadeSlideIn(
       offset: 14,
@@ -219,17 +277,22 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
             final order = readingOrder(chaps.data ?? const []);
             final p = prog.data;
             final at = p?.indexIn(order) ?? 0;
+            final startPage = p?.pageIn(order) ?? 0;
+            final caughtUp = p?.isCaughtUpIn(order) ?? false;
             final resume = p != null && at >= 0 && at < order.length;
+            final srcLabel = MangaSourceMatch.sourceLabelOf(m);
             return Wrap(spacing: 10, runSpacing: 10, children: [
               PillButton(
                 primary: true,
                 icon: Icons.auto_stories_rounded,
                 label: order.isEmpty
                     ? (chaps.connectionState == ConnectionState.waiting ? 'Loading…' : 'No chapters')
-                    : resume
-                        ? 'Continue ${order[at].label}${p.page > 0 ? ' · p. ${p.page + 1}' : ''}'
-                        : 'Start reading',
-                onTap: order.isEmpty ? () {} : () => resume ? _read(order, at, page: p.page) : _read(order, 0),
+                    : caughtUp
+                        ? 'Caught up · ${order[at].label}'
+                        : resume
+                            ? 'Continue ${order[at].label}${startPage > 0 ? ' · p. ${startPage + 1}' : ''}'
+                            : 'Start reading',
+                onTap: order.isEmpty ? () {} : () => resume ? _read(order, at, page: startPage) : _read(order, 0),
               ),
               ValueListenableBuilder<List<Manga>>(
                 valueListenable: MangaFavorites.items,
@@ -241,6 +304,29 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
                     onTap: () => MangaFavorites.toggle(m),
                   );
                 },
+              ),
+              ListenableBuilder(
+                listenable: Listenable.merge([MangaFavorites.revision, MangaFolders.items]),
+                builder: (context, _) {
+                  final fids = MangaFavorites.foldersOf(m.id);
+                  final valid = [
+                    for (final id in fids)
+                      if (MangaFolders.byId(id) case final f?) f.name,
+                  ];
+                  final label = valid.isEmpty
+                      ? 'Folders'
+                      : (valid.length == 1 ? valid.single : '${valid.length} folders');
+                  return PillButton(
+                    icon: valid.isEmpty ? Icons.folder_outlined : Icons.folder_rounded,
+                    label: label,
+                    onTap: () => openMangaFoldersSheet(context, m),
+                  );
+                },
+              ),
+              PillButton(
+                icon: Icons.swap_horiz_rounded,
+                label: srcLabel == 'Unmatched' ? 'Pick source' : 'Source: $srcLabel',
+                onTap: _switchSource,
               ),
               // (all of it or the chapters you pick, into Downloads; not on a TV, which has none)
               if (NavLayout.downloadsHere && order.isNotEmpty)
@@ -281,14 +367,24 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
           }
           final order = readingOrder(snap.data!);
           if (order.isEmpty) {
-            return const SliverToBoxAdapter(
-              child: EmptyState(icon: Icons.menu_book_outlined, title: 'No chapters yet', body: 'Check back later.'),
+            final unmatched = MangaSourceMatch.isImported(m.id) && MangaFavorites.linkedOf(m.id) == null;
+            return SliverToBoxAdapter(
+              child: EmptyState(
+                icon: unmatched ? Icons.travel_explore_rounded : Icons.menu_book_outlined,
+                title: unmatched ? 'Pick a source for this series' : 'No chapters yet',
+                body: unmatched
+                    ? 'No automatic title match was found. Choose which VyseTV source to read "${m.title}" from.'
+                    : 'Check back later or try switching sources.',
+                action: ('Switch source', _switchSource),
+              ),
             );
           }
           return FutureBuilder<MangaProgress?>(
             future: _progress,
             builder: (context, prog) {
-              final current = prog.data?.indexIn(order);
+              final p = prog.data;
+              final current = p?.indexIn(order);
+              final caughtUp = p?.isCaughtUpIn(order) ?? false;
               int indexAt(int i) => _newestFirst ? order.length - 1 - i : i;
               return SliverMainAxisGroup(slivers: [
                 SliverToBoxAdapter(child: ShelfHeader(title: '${order.length} chapters')),
@@ -308,12 +404,14 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
                     itemCount: order.length,
                     itemBuilder: (context, i) {
                       final index = indexAt(i);
+                      final isCurrent = !caughtUp && index == current;
+                      final isRead = p?.isChapterRead(order, index) ?? false;
                       return _ChapterTile(
                         chapter: order[index],
-                        current: index == current,
-                        read: current != null && index < current,
+                        current: isCurrent,
+                        read: isRead,
                         saved: Downloads.instance.savedChapter(order[index].id) != null,
-                        onTap: () => index == current ? _read(order, index, page: prog.data!.page) : _read(order, index),
+                        onTap: () => isCurrent ? _read(order, index, page: p!.pageIn(order)) : _read(order, index),
                       );
                     },
                   ),

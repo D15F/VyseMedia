@@ -8,6 +8,7 @@ import 'data/sources/badges.dart' show Badges;
 import 'data/audiobooks/audiobook_player.dart' show AudiobookPlayer;
 import 'data/discord/discord_presence.dart' show DiscordPresence;
 import 'data/playback/now_playing.dart';
+import 'data/manga/manga_folders.dart' show MangaFolders;
 import 'data/manga/manga_library.dart' show MangaFavorites, MangaHistory;
 import 'data/manga/sites/site_list.dart' show MangaSites;
 import 'data/party/alerts.dart' show PartyAlerts;
@@ -166,13 +167,21 @@ Future<void> main() async {
       changes: AppSettings.anySynced,
       remoteWinsFirst: true,
     ),
-    SyncSource(kind: 'manga_fav', snapshot: MangaFavorites.syncSnapshot, apply: MangaFavorites.syncApply, changes: MangaFavorites.items),
+    SyncSource(
+      kind: 'manga_fav',
+      snapshot: MangaFavorites.syncSnapshot,
+      apply: MangaFavorites.syncApply,
+      changes: MangaFavorites.revision,
+      timeOf: (d) => (d['u'] as num?)?.toInt(),
+    ),
+    MangaFolders.syncSource,
     SyncSource(
       kind: 'manga_read',
       snapshot: MangaHistory.syncSnapshot,
       apply: MangaHistory.syncApply,
       changes: MangaHistory.revision,
       timeOf: (d) => (d['t'] as num?)?.toInt(),
+      merge: MangaHistory.syncMerge,
     ),
     SyncSource(
       kind: 'audiobooks',

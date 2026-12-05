@@ -12,6 +12,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
+import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.util.Log
 import android.speech.RecognizerIntent
@@ -73,6 +74,11 @@ class MainActivity : FlutterActivity() {
 
   // Voice search (lib/widgets/voice_search.dart): the answer waiting for Android's "Speak now"
   private var pendingVoice: MethodChannel.Result? = null
+
+  // Backup import / export (lib/data/manga/backup_file_io.dart)
+  private var pendingPickFile: MethodChannel.Result? = null
+  private var pendingSaveFile: MethodChannel.Result? = null
+  private var pendingSaveBytes: ByteArray? = null
 
   private fun speechIntent(prompt: String?): Intent =
     Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -568,6 +574,58 @@ class MainActivity : FlutterActivity() {
       result.success(null)
     }
 
+    // VyseTV: picking and saving backup archives through Android's document picker (SAF)
+    MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/files").setMethodCallHandler { call, result ->
+      when (call.method) {
+        "pickFile" -> {
+          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+          if (intent.resolveActivity(packageManager) == null) {
+            result.error("UNAVAILABLE", "No file picker on this device.", null)
+            return@setMethodCallHandler
+          }
+          pendingPickFile?.success(null)
+          pendingPickFile = result
+          try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PICK_FILE_REQUEST)
+          } catch (e: ActivityNotFoundException) {
+            pendingPickFile = null
+            result.error("UNAVAILABLE", "No file picker on this device.", null)
+          }
+        }
+        "saveFile" -> {
+          val name = call.argument<String>("name") ?: "vysetv_backup.tachibk"
+          val bytes = call.argument<ByteArray>("bytes")
+          if (bytes == null) {
+            result.error("BAD_ARGS", "Missing bytes to save.", null)
+            return@setMethodCallHandler
+          }
+          val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/octet-stream")
+            .putExtra(Intent.EXTRA_TITLE, name)
+          if (intent.resolveActivity(packageManager) == null) {
+            result.notImplemented()
+            return@setMethodCallHandler
+          }
+          pendingSaveFile?.success(null)
+          pendingSaveFile = result
+          pendingSaveBytes = bytes
+          try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, SAVE_FILE_REQUEST)
+          } catch (e: ActivityNotFoundException) {
+            pendingSaveFile = null
+            pendingSaveBytes = null
+            result.notImplemented()
+          }
+        }
+        else -> result.notImplemented()
+      }
+    }
+
     // VyseTV: the updater hands a downloaded, checked APK to Android's own installer
     // (lib/data/updates/updater.dart). Android asks the person before anything is installed.
     MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/update").setMethodCallHandler { call, result ->
@@ -651,6 +709,57 @@ class MainActivity : FlutterActivity() {
       val heard = if (resultCode == RESULT_OK) data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null
       pendingVoice?.success(heard)
       pendingVoice = null
+      return
+    }
+    if (requestCode == PICK_FILE_REQUEST) {
+      val reply = pendingPickFile
+      pendingPickFile = null
+      val uri = if (resultCode == RESULT_OK) data?.data else null
+      if (uri == null) {
+        reply?.success(null)
+        return
+      }
+      try {
+        var name = uri.lastPathSegment ?: "backup.tachibk"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+          if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && !c.isNull(idx)) name = c.getString(idx)
+          }
+        }
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        reply?.success(if (bytes != null) mapOf("name" to name, "bytes" to bytes) else null)
+      } catch (e: Exception) {
+        reply?.error("READ_FAILED", e.message, null)
+      }
+      return
+    }
+    if (requestCode == SAVE_FILE_REQUEST) {
+      val reply = pendingSaveFile
+      val bytes = pendingSaveBytes
+      pendingSaveFile = null
+      pendingSaveBytes = null
+      val uri = if (resultCode == RESULT_OK) data?.data else null
+      if (uri == null || bytes == null) {
+        reply?.success(null)
+        return
+      }
+      try {
+        contentResolver.openOutputStream(uri, "wt")?.use { out ->
+          out.write(bytes)
+          out.flush()
+        }
+        var savedName = uri.lastPathSegment ?: "backup.tachibk"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+          if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && !c.isNull(idx)) savedName = c.getString(idx)
+          }
+        }
+        reply?.success(savedName)
+      } catch (e: Exception) {
+        reply?.error("WRITE_FAILED", e.message, null)
+      }
       return
     }
     if (!externalPlayerChannel.onActivityResult(requestCode, resultCode, data)) {
@@ -754,6 +863,8 @@ class MainActivity : FlutterActivity() {
     private const val TAG = "VyseMainActivity"
 
     private const val VOICE_REQUEST = 7301
+    private const val PICK_FILE_REQUEST = 7302
+    private const val SAVE_FILE_REQUEST = 7303
 
     // about 2.2 GB: above what 2 GB boxes report, below 3 GB ones (upstream's line)
     private const val LOW_MEM_THRESHOLD_BYTES = 2252L shl 20

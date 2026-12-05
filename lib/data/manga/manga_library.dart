@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -63,6 +64,13 @@ double? chapterNumber(MangaChapter c) {
   return null;
 }
 
+/// Normalises a series title for cross-source and backup matching.
+String normalizeMangaTitle(String s) => s
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^\p{L}\p{N}\s]+', unicode: true), ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
 /// Oldest chapter first, which is the order the reader walks: "Next chapter" and turning past a
 /// chapter's last page go on in the story, and turning back past its first page goes back.
 ///
@@ -90,7 +98,8 @@ List<MangaChapter> readingOrder(List<MangaChapter> chapters) {
   }
   if (l.every((c) => c.number != null)) {
     // (two of one number, two groups' versions say, stay as they were listed)
-    final at = [for (var i = 0; i < l.length; i++) i]..sort((a, b) => l[a].number != l[b].number ? l[a].number!.compareTo(l[b].number!) : a - b);
+    final at = [for (var i = 0; i < l.length; i++) i]
+      ..sort((a, b) => l[a].number != l[b].number ? l[a].number!.compareTo(l[b].number!) : a - b);
     l = [for (final i in at) l[i]];
   }
   return l;
@@ -131,20 +140,115 @@ List<String> pageOrder(List<String> pages) {
   return pages;
 }
 
-/// Saved series, kept on this device.
+/// Extra library metadata carried alongside a saved [Manga] (folder assignments, linked VyseTV
+/// source for imported entries, and timestamps for account sync).
+class MangaEntryMeta {
+  const MangaEntryMeta({
+    this.folders = const [],
+    this.folderNames = const [],
+    this.linked,
+    this.addedAt = 0,
+    this.updatedAt = 0,
+  });
+
+  final List<String> folders;
+  final List<String> folderNames;
+  final Manga? linked;
+  final int addedAt;
+  final int updatedAt;
+
+  MangaEntryMeta copyWith({
+    List<String>? folders,
+    List<String>? folderNames,
+    Manga? linked,
+    bool clearLinked = false,
+    int? addedAt,
+    int? updatedAt,
+  }) =>
+      MangaEntryMeta(
+        folders: folders ?? this.folders,
+        folderNames: folderNames ?? this.folderNames,
+        linked: clearLinked ? null : (linked ?? this.linked),
+        addedAt: addedAt ?? this.addedAt,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
+
+  static MangaEntryMeta fromJson(Map<String, dynamic> j) {
+    Manga? linked;
+    if (j['linked'] is Map) {
+      try {
+        final m = Manga.fromJson(Map<String, dynamic>.from(j['linked'] as Map));
+        if (m.id.isNotEmpty) linked = m;
+      } catch (_) {}
+    }
+    return MangaEntryMeta(
+      folders: [for (final f in (j['folders'] as List?) ?? const []) if ('$f'.isNotEmpty) '$f'],
+      folderNames: [for (final f in (j['folderNames'] as List?) ?? const []) if ('$f'.trim().isNotEmpty) '$f'.trim()],
+      linked: linked,
+      addedAt: (j['addedAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (j['u'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Map<String, dynamic> attachTo(Manga m) => {
+        ...m.toJson(),
+        if (folders.isNotEmpty) 'folders': folders,
+        if (folderNames.isNotEmpty) 'folderNames': folderNames,
+        if (linked != null) 'linked': linked!.toJson(),
+        if (addedAt > 0) 'addedAt': addedAt,
+        if (updatedAt > 0) 'u': updatedAt,
+      };
+}
+
+/// Saved series, kept on this device and synced with your Vyse account (`manga_fav`).
 class MangaFavorites {
   static const _key = 'manga.favorites';
+  static const _linkedKey = 'manga.linked';
   static final items = ValueNotifier<List<Manga>>(const []);
+
+  /// Bumps on any library change (including folder assignments or linked source updates).
+  static final revision = ValueNotifier<int>(0);
+
+  static final _meta = <String, MangaEntryMeta>{};
+  static final _standaloneLinked = <String, Manga>{};
   static bool _loaded = false;
+
+  /// Optional hook notified when incoming sync rows reference folder names.
+  static Future<void> Function(Map<String, String> idToName)? onSyncedFolderHints;
 
   static Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
     final prefs = await SharedPreferences.getInstance();
+    final rawLinked = prefs.getString(_linkedKey);
+    if (rawLinked != null) {
+      try {
+        final map = jsonDecode(rawLinked) as Map;
+        _standaloneLinked.clear();
+        for (final e in map.entries) {
+          if (e.value is Map) {
+            final m = Manga.fromJson(Map<String, dynamic>.from(e.value as Map));
+            if (m.id.isNotEmpty) _standaloneLinked['${e.key}'] = m;
+          }
+        }
+      } catch (_) {}
+    }
     final raw = prefs.getString(_key);
     if (raw == null) return;
     try {
-      items.value = (jsonDecode(raw) as List).map((j) => Manga.fromJson(Map<String, dynamic>.from(j as Map))).toList();
+      final parsed = <Manga>[];
+      _meta.clear();
+      for (final item in (jsonDecode(raw) as List)) {
+        if (item is! Map) continue;
+        final j = Map<String, dynamic>.from(item);
+        final m = Manga.fromJson(j);
+        if (m.id.isEmpty) continue;
+        parsed.add(m);
+        final meta = MangaEntryMeta.fromJson(j);
+        _meta[m.id] = meta;
+        if (meta.linked != null) _standaloneLinked[m.id] = meta.linked!;
+      }
+      items.value = parsed;
     } catch (_) {
       // A corrupt list shouldn't break the tab.
     }
@@ -153,61 +257,350 @@ class MangaFavorites {
   /// Reads them again (another profile's are in place).
   static Future<void> reload() async {
     _loaded = false;
+    _meta.clear();
+    _standaloneLinked.clear();
     items.value = const [];
     await load();
+    revision.value++;
   }
 
   static bool has(Manga m) => items.value.any((f) => f.id == m.id);
 
+  static MangaEntryMeta metaOf(String id) => _meta[id] ?? const MangaEntryMeta();
+
+  static List<String> foldersOf(String id) => _meta[id]?.folders ?? const [];
+
+  /// Linked VyseTV source manga for an imported (`mihon:...`) or manually switched series.
+  static Manga? linkedOf(String id) => _meta[id]?.linked ?? _standaloneLinked[id];
+
+  /// Finds a saved series with the same id or normalised title.
+  static Manga? findMatching({String? id, String? title}) {
+    if (id != null) {
+      for (final m in items.value) {
+        if (m.id == id) return m;
+      }
+    }
+    if (title != null && title.trim().isNotEmpty) {
+      final norm = normalizeMangaTitle(title);
+      if (norm.isNotEmpty) {
+        for (final m in items.value) {
+          if (normalizeMangaTitle(m.title) == norm) return m;
+        }
+      }
+    }
+    return null;
+  }
+
   static Future<void> toggle(Manga m) async {
-    items.value = has(m) ? items.value.where((f) => f.id != m.id).toList() : [m, ...items.value];
+    await load();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (has(m)) {
+      items.value = items.value.where((f) => f.id != m.id).toList();
+      _meta.remove(m.id);
+    } else {
+      _meta[m.id] = (_meta[m.id] ?? const MangaEntryMeta()).copyWith(
+        addedAt: _meta[m.id]?.addedAt != null && _meta[m.id]!.addedAt > 0 ? _meta[m.id]!.addedAt : now,
+        updatedAt: now,
+        linked: _standaloneLinked[m.id],
+      );
+      items.value = [m, ...items.value];
+    }
+    revision.value++;
     await _persist();
   }
 
+  /// Adds or updates [m] in the library, keeping or updating its folder assignments and metadata.
+  static Future<void> put(
+    Manga m, {
+    List<String>? folders,
+    List<String>? folderNames,
+    Manga? linked,
+    int? addedAt,
+  }) async {
+    await load();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final prev = _meta[m.id] ?? const MangaEntryMeta();
+    _meta[m.id] = prev.copyWith(
+      folders: folders,
+      folderNames: folderNames,
+      linked: linked ?? _standaloneLinked[m.id],
+      addedAt: addedAt ?? (prev.addedAt > 0 ? prev.addedAt : now),
+      updatedAt: now,
+    );
+    if (linked != null) _standaloneLinked[m.id] = linked;
+    final existingIdx = items.value.indexWhere((f) => f.id == m.id);
+    if (existingIdx >= 0) {
+      final next = [...items.value];
+      next[existingIdx] = _mergeMangaFields(next[existingIdx], m);
+      items.value = next;
+    } else {
+      items.value = [m, ...items.value];
+    }
+    revision.value++;
+    await _persist();
+  }
+
+  /// Assigns [m] to [folderIds] (adding [m] to the library if it wasn't saved yet when
+  /// [folderIds] is non-empty).
+  static Future<void> setFolders(Manga m, List<String> folderIds, {List<String>? folderNames}) async {
+    await load();
+    final clean = folderIds.where((f) => f.isNotEmpty).toSet().toList();
+    if (!has(m) && clean.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final prev = _meta[m.id] ?? const MangaEntryMeta();
+    _meta[m.id] = prev.copyWith(
+      folders: clean,
+      folderNames: folderNames ?? const [],
+      addedAt: prev.addedAt > 0 ? prev.addedAt : now,
+      updatedAt: now,
+    );
+    if (!has(m)) {
+      items.value = [m, ...items.value];
+    }
+    revision.value++;
+    await _persist();
+  }
+
+  /// Strips a deleted folder id from every saved series without removing the series themselves.
+  static Future<void> stripFolder(String folderId, {bool removeSeries = false}) async {
+    await load();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var changed = false;
+    final toDrop = <String>{};
+    for (final m in items.value) {
+      final cur = _meta[m.id];
+      if (cur == null || !cur.folders.contains(folderId)) continue;
+      changed = true;
+      final nextFolders = cur.folders.where((f) => f != folderId).toList();
+      if (removeSeries && nextFolders.isEmpty) {
+        toDrop.add(m.id);
+        _meta.remove(m.id);
+      } else {
+        _meta[m.id] = cur.copyWith(folders: nextFolders, folderNames: const [], updatedAt: now);
+      }
+    }
+    if (!changed) return;
+    if (toDrop.isNotEmpty) {
+      items.value = items.value.where((m) => !toDrop.contains(m.id)).toList();
+    }
+    revision.value++;
+    await _persist();
+  }
+
+  /// Records the matched or user-chosen VyseTV source [linked] for [m].
+  static Future<void> setLinked(Manga m, Manga? linked) async {
+    await load();
+    if (linked == null) {
+      _standaloneLinked.remove(m.id);
+    } else {
+      _standaloneLinked[m.id] = linked;
+    }
+    if (_meta.containsKey(m.id)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _meta[m.id] = _meta[m.id]!.copyWith(
+        linked: linked,
+        clearLinked: linked == null,
+        updatedAt: now,
+      );
+    }
+    revision.value++;
+    await _persist();
+  }
+
+  /// Batch-replaces or batch-upserts many library items in one persistence + notification pass.
+  static Future<void> applyBatch({
+    required List<(Manga, MangaEntryMeta)> entries,
+    bool clearFirst = false,
+  }) async {
+    await load();
+    final list = clearFirst ? <Manga>[] : [...items.value];
+    if (clearFirst) _meta.clear();
+    final indexById = {for (final (i, m) in list.indexed) m.id: i};
+
+    for (final (m, meta) in entries) {
+      final prev = _meta[m.id];
+      final mergedFolders = <String>{...?prev?.folders, ...meta.folders}.toList();
+      final mergedNames = <String>{...?prev?.folderNames, ...meta.folderNames}.toList();
+      _meta[m.id] = MangaEntryMeta(
+        folders: mergedFolders,
+        folderNames: mergedNames,
+        linked: meta.linked ?? prev?.linked ?? _standaloneLinked[m.id],
+        addedAt: prev != null && prev.addedAt > 0 ? prev.addedAt : meta.addedAt,
+        updatedAt: math.max(prev?.updatedAt ?? 0, meta.updatedAt),
+      );
+      if (_meta[m.id]!.linked != null) _standaloneLinked[m.id] = _meta[m.id]!.linked!;
+      final at = indexById[m.id];
+      if (at != null) {
+        list[at] = _mergeMangaFields(list[at], m);
+      } else {
+        indexById[m.id] = list.length;
+        list.add(m);
+      }
+    }
+
+    items.value = list;
+    revision.value++;
+    await _persist();
+  }
+
+  static Manga _mergeMangaFields(Manga existing, Manga incoming) => Manga(
+        id: existing.id,
+        title: existing.title.isNotEmpty ? existing.title : incoming.title,
+        coverSmall: existing.coverSmall ?? incoming.coverSmall,
+        coverNormal: existing.coverNormal ?? incoming.coverNormal,
+        type: (existing.type?.isNotEmpty ?? false) ? existing.type : incoming.type,
+        status: (existing.status?.isNotEmpty ?? false) ? existing.status : incoming.status,
+        year: (existing.year?.isNotEmpty ?? false) ? existing.year : incoming.year,
+        author: (existing.author?.isNotEmpty ?? false) ? existing.author : incoming.author,
+        tags: existing.tags.isNotEmpty ? existing.tags : incoming.tags,
+        synopsis: (existing.synopsis?.isNotEmpty ?? false) ? existing.synopsis : incoming.synopsis,
+        url: existing.url.isNotEmpty ? existing.url : incoming.url,
+      );
+
   static Future<void> _persist() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_key, jsonEncode(items.value.map((m) => m.toJson()).toList()));
+    final encoded = jsonEncode([
+      for (final m in items.value) (_meta[m.id] ?? const MangaEntryMeta()).attachTo(m),
+    ]);
+    await prefs.setString(_key, encoded);
+    await prefs.setString(
+      _linkedKey,
+      jsonEncode({for (final e in _standaloneLinked.entries) e.key: e.value.toJson()}),
+    );
   }
 
   // ── account sync ──
 
   static Future<Map<String, Map<String, dynamic>>> syncSnapshot() async {
     await load();
-    return {for (final m in items.value) m.id: Map<String, dynamic>.from(m.toJson())};
+    return {
+      for (final m in items.value) m.id: (_meta[m.id] ?? const MangaEntryMeta()).attachTo(m),
+    };
   }
 
   static Future<void> syncApply(String id, Map<String, dynamic>? data) async {
     await load();
     final rest = items.value.where((f) => f.id != id).toList();
-    if (data != null) {
+    if (data == null) {
+      _meta.remove(id);
+    } else {
       try {
-        rest.insert(0, Manga.fromJson(data));
+        final m = Manga.fromJson(data);
+        if (m.id.isNotEmpty) {
+          final meta = MangaEntryMeta.fromJson(data);
+          _meta[m.id] = meta;
+          if (meta.linked != null) _standaloneLinked[m.id] = meta.linked!;
+          rest.insert(0, m);
+          if (meta.folders.isNotEmpty && meta.folderNames.isNotEmpty && onSyncedFolderHints != null) {
+            final hints = <String, String>{};
+            for (var i = 0; i < meta.folders.length && i < meta.folderNames.length; i++) {
+              hints[meta.folders[i]] = meta.folderNames[i];
+            }
+            if (hints.isNotEmpty) await onSyncedFolderHints!(hints);
+          }
+        }
       } catch (_) {}
     }
     items.value = rest;
+    revision.value++;
     await _persist();
   }
 }
 
-/// A reading-history row: which series, and where the reader left off.
+/// A reading-history row: which series, where the reader left off, and which chapters were read.
 class MangaProgress {
-  const MangaProgress(this.manga, this.chapterIndex, this.page, this.chapterLabel);
+  const MangaProgress(
+    this.manga,
+    this.chapterIndex,
+    this.page,
+    this.chapterLabel, {
+    this.chapterNum,
+    this.readUpTo,
+    this.readNumbers = const [],
+    this.completedCurrent = false,
+    this.lastReadMs = 0,
+  });
+
   final Manga manga;
   final int chapterIndex;
   final int page;
   final String? chapterLabel;
+  final double? chapterNum;
+  final double? readUpTo;
+  final List<double> readNumbers;
 
-  /// Where the saved chapter is in [order] (a [readingOrder]): at the saved place, unless the
-  /// chapter there is not the one saved by name. Then it is found by its name: a series whose
-  /// chapters had no numbers was read newest first, and its saved place counted that way.
-  /// (The saved place, as it is, when no chapter has that name.)
+  /// True when the saved chapter itself was already finished (e.g. caught up in a Mihon backup),
+  /// so if a newer chapter exists in [order] after it, "Continue" advances to that newer chapter.
+  final bool completedCurrent;
+  final int lastReadMs;
+
+  /// Where the saved chapter sits in [order] (a [readingOrder]): matched by exact name first,
+  /// then by chapter number (so progress imported from Mihon or switched across sources lands on
+  /// the exact chapter), and finally by [chapterIndex].
   int indexIn(List<MangaChapter> order) {
+    if (order.isEmpty) return 0;
+    final matched = _rawMatchIn(order);
+    if (completedCurrent && matched >= 0 && matched + 1 < order.length) {
+      return matched + 1;
+    }
+    return matched.clamp(0, order.length - 1);
+  }
+
+  /// Page to resume at when opening `order[indexIn(order)]`.
+  int pageIn(List<MangaChapter> order) {
+    if (order.isEmpty) return 0;
+    final matched = _rawMatchIn(order);
+    if (completedCurrent && matched >= 0) return 0;
+    return page;
+  }
+
+  /// True when every chapter currently in [order] has already been read.
+  bool isCaughtUpIn(List<MangaChapter> order) {
+    if (order.isEmpty || !completedCurrent) return false;
+    final matched = _rawMatchIn(order);
+    return matched >= order.length - 1;
+  }
+
+  /// Whether `order[index]` should display a read checkmark (`✓`).
+  bool isChapterRead(List<MangaChapter> order, int index) {
+    if (index < 0 || index >= order.length) return false;
+    final ch = order[index];
+    final num = chapterNumber(ch);
+    if (num != null) {
+      if (readNumbers.any((r) => (r - num).abs() < 0.001)) return true;
+      if (readUpTo != null && num <= readUpTo! + 0.001) {
+        // Unless this is the actively-being-read unfinished chapter
+        final curIdx = indexIn(order);
+        if (!isCaughtUpIn(order) && index == curIdx && !completedCurrent) return false;
+        return true;
+      }
+    }
+    final cur = indexIn(order);
+    if (isCaughtUpIn(order)) return index <= cur;
+    return index < cur;
+  }
+
+  int _rawMatchIn(List<MangaChapter> order) {
     final want = chapterLabel?.trim() ?? '';
     bool named(MangaChapter c) => c.label == want || c.rawName.trim() == want || c.name?.trim() == want;
     final here = chapterIndex >= 0 && chapterIndex < order.length;
-    if (want.isEmpty || (here && named(order[chapterIndex]))) return chapterIndex;
-    final j = order.indexWhere(named);
-    return j >= 0 ? j : chapterIndex;
+    if (want.isNotEmpty) {
+      if (here && named(order[chapterIndex])) return chapterIndex;
+      final byName = order.indexWhere(named);
+      if (byName >= 0) return byName;
+    }
+    final targetNum = chapterNum ?? (want.isEmpty ? null : chapterNumber(MangaChapter.fromRaw('', want, '')));
+    if (targetNum != null) {
+      if (here) {
+        final hn = chapterNumber(order[chapterIndex]);
+        if (hn != null && (hn - targetNum).abs() < 0.001) return chapterIndex;
+      }
+      for (var i = 0; i < order.length; i++) {
+        final cn = chapterNumber(order[i]);
+        if (cn != null && (cn - targetNum).abs() < 0.001) return i;
+      }
+    }
+    return chapterIndex;
   }
 
   static int _int(Map<String, dynamic> j, List<String> keys) {
@@ -219,27 +612,54 @@ class MangaProgress {
     return 0;
   }
 
+  static double? _double(Object? v) {
+    if (v is num) return v.toDouble();
+    if (v is String) return double.tryParse(v);
+    return null;
+  }
+
   static MangaProgress? tryParse(Map<String, dynamic> j) {
     try {
       final raw = j['manga'];
       final manga = Manga.fromJson(raw is Map ? Map<String, dynamic>.from(raw) : j);
+      if (manga.id.isEmpty) return null;
       final label = j['chapterName'] ?? j['chapterTitle'] ?? j['lastChapter'];
+      final rawReads = j['readNumbers'];
       return MangaProgress(
         manga,
         _int(j, const ['chapterIndex', 'chapter', 'lastChapterIndex']),
         _int(j, const ['pageIndex', 'page', 'lastPage']),
         label is String ? label : null,
+        chapterNum: _double(j['chapterNumber']),
+        readUpTo: _double(j['readUpTo']),
+        readNumbers: rawReads is List
+            ? [for (final x in rawReads) if (_double(x) case final d?) d]
+            : const [],
+        completedCurrent: j['completedCurrent'] == true,
+        lastReadMs: _int(j, const ['t']),
       );
     } catch (_) {
       return null;
     }
   }
+
+  Map<String, dynamic> toSyncRow() => {
+        'manga': manga.toJson(),
+        'chapterIndex': chapterIndex,
+        'pageIndex': page,
+        'chapterName': chapterLabel,
+        if (chapterNum != null) 'chapterNumber': chapterNum,
+        if (readUpTo != null) 'readUpTo': readUpTo,
+        if (readNumbers.isNotEmpty) 'readNumbers': readNumbers.length > 2500 ? readNumbers.sublist(readNumbers.length - 2500) : readNumbers,
+        if (completedCurrent) 'completedCurrent': true,
+        't': lastReadMs,
+      };
 }
 
 /// Reading history, newest first. Bumped whenever the reader saves progress so shelves refresh.
 ///
-/// Alongside the scraper's own history it keeps a synced copy with "last read" times, so the
-/// account can bring progress from other devices.
+/// Alongside the scraper's own history it keeps a synced copy with "last read" times and read
+/// chapter numbers, so the account can bring progress from other devices and Mihon backups.
 class MangaHistory {
   static final revision = ValueNotifier(0);
   static const _syncKey = 'manga.history.synced';
@@ -289,15 +709,38 @@ class MangaHistory {
     final synced = await _rows();
     final out = <String, Map<String, dynamic>>{...synced};
     for (final p in await load()) {
-      out.putIfAbsent(p.manga.id, () => {
-        'manga': p.manga.toJson(),
-        'chapterIndex': p.chapterIndex,
-        'pageIndex': p.page,
-        'chapterName': p.chapterLabel,
-        't': 0,
-      });
+      out.putIfAbsent(p.manga.id, () => p.toSyncRow());
     }
     return out;
+  }
+
+  /// Combines reading progress from two devices so read chapter marks from both are kept while
+  /// the newer reading position wins.
+  static Map<String, dynamic> syncMerge(Map<String, dynamic> mine, Map<String, dynamic> theirs) {
+    final pMine = MangaProgress.tryParse(mine);
+    final pTheirs = MangaProgress.tryParse(theirs);
+    if (pMine == null) return theirs;
+    if (pTheirs == null) return mine;
+
+    final tMine = (mine['t'] as num?)?.toInt() ?? 0;
+    final tTheirs = (theirs['t'] as num?)?.toInt() ?? 0;
+    final win = tTheirs > tMine ? pTheirs : pMine;
+    final combinedReads = <double>{...pMine.readNumbers, ...pTheirs.readNumbers}.toList()..sort();
+    double? maxReadUpTo = pMine.readUpTo;
+    if (pTheirs.readUpTo != null && (maxReadUpTo == null || pTheirs.readUpTo! > maxReadUpTo)) {
+      maxReadUpTo = pTheirs.readUpTo;
+    }
+    return MangaProgress(
+      win.manga,
+      win.chapterIndex,
+      win.page,
+      win.chapterLabel,
+      chapterNum: win.chapterNum,
+      readUpTo: maxReadUpTo,
+      readNumbers: combinedReads,
+      completedCurrent: win.completedCurrent,
+      lastReadMs: math.max(tMine, tTheirs),
+    ).toSyncRow();
   }
 
   static Future<void> syncApply(String id, Map<String, dynamic>? data) async {
@@ -308,7 +751,8 @@ class MangaHistory {
         await mangaService.removeHistory(id);
       } catch (_) {}
     } else {
-      synced[id] = data;
+      final existing = synced[id];
+      synced[id] = existing != null ? syncMerge(existing, data) : data;
     }
     await _saveRows();
     revision.value++;
@@ -323,13 +767,65 @@ class MangaHistory {
 
   static Future<void> save(Manga m, int chapterIndex, int page, List<MangaChapter> chapters) async {
     await mangaService.saveProgress(m, chapterIndex, page, chapters);
-    (await _rows())[m.id] = {
-      'manga': m.toJson(),
-      'chapterIndex': chapterIndex,
-      'pageIndex': page,
-      'chapterName': chapterIndex >= 0 && chapterIndex < chapters.length ? chapters[chapterIndex].label : null,
-      't': DateTime.now().millisecondsSinceEpoch,
-    };
+    final rows = await _rows();
+    final prev = rows[m.id] == null ? null : MangaProgress.tryParse(rows[m.id]!);
+    final inBounds = chapterIndex >= 0 && chapterIndex < chapters.length;
+    final curChapter = inBounds ? chapters[chapterIndex] : null;
+    final curNum = curChapter == null ? null : chapterNumber(curChapter);
+
+    // Every chapter before chapterIndex in reading order counts as read, merged with any prior read marks.
+    final reads = <double>{...?prev?.readNumbers};
+    double? readUpTo = prev?.readUpTo;
+    for (var i = 0; i < chapterIndex && i < chapters.length; i++) {
+      final n = chapterNumber(chapters[i]);
+      if (n != null) {
+        reads.add(n);
+        if (readUpTo == null || n > readUpTo) readUpTo = n;
+      }
+    }
+    final sortedReads = reads.toList()..sort();
+
+    rows[m.id] = MangaProgress(
+      m,
+      chapterIndex,
+      page,
+      curChapter?.label,
+      chapterNum: curNum,
+      readUpTo: readUpTo,
+      readNumbers: sortedReads,
+      completedCurrent: false,
+      lastReadMs: DateTime.now().millisecondsSinceEpoch,
+    ).toSyncRow();
+    await _saveRows();
+    revision.value++;
+  }
+
+  /// Batch-writes imported reading progress rows (merging with existing progress unless
+  /// [clearFirst] is true).
+  static Future<void> applyImportedBatch(
+    List<MangaProgress> imported, {
+    bool clearFirst = false,
+  }) async {
+    final rows = await _rows();
+    if (clearFirst) rows.clear();
+    for (final p in imported) {
+      final incoming = p.toSyncRow();
+      final existing = rows[p.manga.id];
+      if (existing == null) {
+        rows[p.manga.id] = incoming;
+      } else {
+        // When merging a backup, also let higher chapter progress win even if the backup timestamp is older.
+        final prev = MangaProgress.tryParse(existing);
+        final prevNum = prev?.chapterNum ?? prev?.readUpTo ?? -1;
+        final nextNum = p.chapterNum ?? p.readUpTo ?? -1;
+        if (nextNum > prevNum) {
+          final bumped = {...incoming, 't': math.max(p.lastReadMs, (existing['t'] as num?)?.toInt() ?? 0)};
+          rows[p.manga.id] = syncMerge(existing, bumped);
+        } else {
+          rows[p.manga.id] = syncMerge(existing, incoming);
+        }
+      }
+    }
     await _saveRows();
     revision.value++;
   }

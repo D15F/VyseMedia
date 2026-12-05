@@ -2,10 +2,12 @@ import AVFoundation
 import Flutter
 import GameController
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var gamepads: Gamepads?
+  private var backupFiles: BackupFilesChannel?
 
   override func application(
     _ application: UIApplication,
@@ -46,6 +48,10 @@ import UIKit
     // VyseTV: game controllers (lib/dpad/gamepad.dart), read once the app turns them on
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VyseGamepads") {
       gamepads = Gamepads(messenger: registrar.messenger())
+    }
+    // VyseTV: Mihon / Tachiyomi backup import & export through the iOS Files picker
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VyseBackupFiles") {
+      backupFiles = BackupFilesChannel(messenger: registrar.messenger())
     }
   }
 }
@@ -161,5 +167,120 @@ final class Gamepads {
   private func reportConnected() {
     let first = GCController.controllers().first { $0.extendedGamepad != nil }
     channel.invokeMethod("connected", arguments: first.map { $0.vendorName ?? "Game controller" })
+  }
+}
+
+/// Picks and exports backup files via the iOS Files app (`vyse/files`).
+final class BackupFilesChannel: NSObject, UIDocumentPickerDelegate {
+  private let channel: FlutterMethodChannel
+  private var pendingResult: FlutterResult?
+  private var isSaving = false
+  private var tempExportUrl: URL?
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "vyse/files", binaryMessenger: messenger)
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let keyWindow = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+    var top = keyWindow?.rootViewController
+    while let presented = top?.presentedViewController {
+      top = presented
+    }
+    return top
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard let presenter = topViewController() else {
+      result(FlutterError(code: "UNAVAILABLE", message: "No active screen to present Files picker.", details: nil))
+      return
+    }
+    switch call.method {
+    case "pickFile":
+      pendingResult?(nil)
+      pendingResult = result
+      isSaving = false
+      let picker: UIDocumentPickerViewController
+      if #available(iOS 14.0, *) {
+        picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.item], asCopy: true)
+      } else {
+        picker = UIDocumentPickerViewController(documentTypes: ["public.item"], in: .import)
+      }
+      picker.delegate = self
+      picker.allowsMultipleSelection = false
+      presenter.present(picker, animated: true)
+
+    case "saveFile":
+      guard let args = call.arguments as? [String: Any],
+            let name = args["name"] as? String,
+            let typed = args["bytes"] as? FlutterStandardTypedData else {
+        result(FlutterError(code: "BAD_ARGS", message: "Missing name or bytes.", details: nil))
+        return
+      }
+      let tempUrl = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+      do {
+        try typed.data.write(to: tempUrl, options: .atomic)
+      } catch {
+        result(FlutterError(code: "WRITE_FAILED", message: error.localizedDescription, details: nil))
+        return
+      }
+      pendingResult?(nil)
+      pendingResult = result
+      isSaving = true
+      tempExportUrl = tempUrl
+      let picker: UIDocumentPickerViewController
+      if #available(iOS 14.0, *) {
+        picker = UIDocumentPickerViewController(forExporting: [tempUrl], asCopy: true)
+      } else {
+        picker = UIDocumentPickerViewController(url: tempUrl, in: .exportToService)
+      }
+      picker.delegate = self
+      presenter.present(picker, animated: true)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func cleanupTemp() {
+    if let url = tempExportUrl {
+      try? FileManager.default.removeItem(at: url)
+      tempExportUrl = nil
+    }
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    let reply = pendingResult
+    pendingResult = nil
+    cleanupTemp()
+    reply?(nil)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    let reply = pendingResult
+    pendingResult = nil
+    guard let url = urls.first else {
+      cleanupTemp()
+      reply?(nil)
+      return
+    }
+    if isSaving {
+      cleanupTemp()
+      reply?(url.lastPathComponent)
+      return
+    }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let data = try Data(contentsOf: url)
+      reply?(["name": url.lastPathComponent, "bytes": FlutterStandardTypedData(bytes: data)])
+    } catch {
+      reply?(FlutterError(code: "READ_FAILED", message: error.localizedDescription, details: nil))
+    }
   }
 }

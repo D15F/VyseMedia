@@ -12,13 +12,24 @@ import '../../widgets/section_chrome.dart';
 
 /// Cover with its title and type underneath. [heroTag] flies the cover into the details page.
 class MangaCard extends StatelessWidget {
-  const MangaCard({super.key, required this.manga, required this.heroTag, required this.onTap, this.caption, this.onRemove});
+  const MangaCard({
+    super.key,
+    required this.manga,
+    required this.heroTag,
+    required this.onTap,
+    this.caption,
+    this.onRemove,
+    this.onLongPressAction,
+  });
   final Manga manga;
   final String heroTag;
   final VoidCallback onTap;
 
   /// Shows an × on hover (always on phones) that calls this, e.g. to drop it from Continue reading.
   final VoidCallback? onRemove;
+
+  /// Optional hold-OK / long-press action without drawing the × badge (e.g. assigning folders in Library).
+  final VoidCallback? onLongPressAction;
 
   /// Replaces the type / year line (e.g. "Chapter 12" on Continue reading).
   final String? caption;
@@ -32,8 +43,8 @@ class MangaCard extends StatelessWidget {
         child: OutlineCard(
           label: manga.title,
           onTap: onTap,
-          // holding OK does what the × does
-          onLongPress: onRemove,
+          // holding OK does what the × (or custom card action) does
+          onLongPress: onLongPressAction ?? onRemove,
           builder: (hovered) => Stack(fit: StackFit.expand, children: [
             Hero(tag: heroTag, child: NetImage(url: manga.cover, fallback: Icons.menu_book_rounded)),
             IgnorePointer(

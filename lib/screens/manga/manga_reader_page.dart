@@ -54,7 +54,13 @@ Future<void> resumeReading(BuildContext context, MangaProgress p) async {
   try {
     final order = readingOrder(await chaptersOf(p.manga));
     if (!context.mounted || order.isEmpty) return;
-    await openReader(context, manga: p.manga, chapters: order, index: p.indexIn(order).clamp(0, order.length - 1), startPage: p.page);
+    await openReader(
+      context,
+      manga: p.manga,
+      chapters: order,
+      index: p.indexIn(order).clamp(0, order.length - 1),
+      startPage: p.pageIn(order),
+    );
   } catch (_) {
     if (context.mounted) showToast(context, const Text("Couldn't load this series"), icon: Icons.error_outline_rounded);
   }

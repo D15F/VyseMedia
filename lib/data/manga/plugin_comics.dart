@@ -18,6 +18,7 @@ import '../sources/addons.dart';
 import '../sources/plugins/js_plugins.dart';
 import '../sources/plugins/plugin_catalogs.dart';
 import 'manga_library.dart' show MangaArt, mangaService;
+import 'manga_source_match.dart';
 import 'sites/fixed_picture.dart';
 import 'sites/site_comics.dart';
 import 'sites/site_list.dart';
@@ -226,12 +227,9 @@ abstract final class PluginComics {
   }
 }
 
-/// [m]'s chapters: from its plugin, its site (Sources), or the built-in source.
-Future<List<MangaChapter>> chaptersOf(Manga m) => PluginComics.isPlugin(m.id)
-    ? PluginComics.series(m).then((x) => x.chapters)
-    : MangaSites.isSite(m.id)
-    ? SiteComics.series(m).then((x) => x.chapters)
-    : mangaService.getChapters(m.id);
+/// [m]'s chapters: from its linked/auto-matched source, its plugin, its site (Sources), or the
+/// built-in source.
+Future<List<MangaChapter>> chaptersOf(Manga m) => MangaSourceMatch.chaptersFor(m);
 
 /// Chapter [c]'s pages: the downloaded ones when it is in Downloads (file: links, read with or
 /// without the internet), else from its plugin, its site (Sources), or the built-in source.
