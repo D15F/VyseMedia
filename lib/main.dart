@@ -150,7 +150,10 @@ Future<void> main() async {
       snapshot: WatchProgress.syncSnapshot,
       apply: WatchProgress.syncApply,
       changes: WatchProgress.entries,
-      timeOf: (d) => (d['u'] as num?)?.toInt(),
+      timeOf: (d) {
+        final u = (d['u'] as num?)?.toInt();
+        return (u != null && u > 0) ? u : null;
+      },
       merge: WatchProgress.syncMerge,
     ),
     SyncSource(
@@ -172,7 +175,10 @@ Future<void> main() async {
       snapshot: MangaFavorites.syncSnapshot,
       apply: MangaFavorites.syncApply,
       changes: MangaFavorites.revision,
-      timeOf: (d) => (d['u'] as num?)?.toInt(),
+      timeOf: (d) {
+        final u = (d['u'] as num?)?.toInt();
+        return (u != null && u > 0) ? u : null;
+      },
     ),
     MangaFolders.syncSource,
     SyncSource(
@@ -180,7 +186,10 @@ Future<void> main() async {
       snapshot: MangaHistory.syncSnapshot,
       apply: MangaHistory.syncApply,
       changes: MangaHistory.revision,
-      timeOf: (d) => (d['t'] as num?)?.toInt(),
+      timeOf: (d) {
+        final t = (d['t'] as num?)?.toInt();
+        return (t != null && t > 0) ? t : null;
+      },
       merge: MangaHistory.syncMerge,
     ),
     SyncSource(
