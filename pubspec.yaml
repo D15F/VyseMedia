@@ -90,6 +90,7 @@ dependencies:
   # (named for lib/core/platform/webos_secrets.dart, which stands in front of the plugin's store on an LG TV)
   flutter_secure_storage_platform_interface: ^2.1.1
   flutter_js: ^0.8.7
+  flutter_inappwebview: ^6.1.5
   ffi: ^2.2.0
   # Material You's colours on Android 12+, the accent on Windows and macOS (Settings > Appearance >
   # Vyse); never asked on a TV

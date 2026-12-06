@@ -24,6 +24,7 @@ import 'manga_widgets.dart';
 import '../../widgets/media_rows.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
+import 'aidoku_webview_page.dart';
 import 'manga_details_page.dart';
 import 'manga_library_page.dart';
 import 'manga_reader_page.dart';
@@ -349,7 +350,7 @@ class _MangaPageState extends State<MangaPage> {
                         )
                       : aidoku != null && aidoku.baseUrl != null
                       ? PillButton(
-                          label: AidokuCookies.supportsNativeWebView ? 'WebView' : 'Cookies',
+                          label: AidokuCookies.supportsWebView ? 'WebView' : 'Cookies',
                           icon: Icons.public_rounded,
                           onTap: () => _openAidokuVerify(aidoku.baseUrl!),
                         )
@@ -572,9 +573,9 @@ class _MangaPageState extends State<MangaPage> {
   }
 
   Future<void> _openAidokuVerify(String url) async {
-    if (AidokuCookies.supportsNativeWebView) {
-      final session = await AidokuCookies.openNativeWebView(url);
-      if (session != null && mounted) _restart();
+    if (AidokuCookies.supportsWebView) {
+      final ok = await openAidokuWebView(context, url);
+      if (ok && mounted) _restart();
       return;
     }
     await AidokuCookies.load();
@@ -667,11 +668,11 @@ class _MangaPageState extends State<MangaPage> {
         return EmptyState(
           icon: Icons.verified_user_outlined,
           title: 'Cloudflare check required',
-          body: AidokuCookies.supportsNativeWebView
+          body: AidokuCookies.supportsWebView
               ? 'Open the site in WebView, complete the verification check, and tap Done.'
-              : 'This site requires a Cloudflare browser check. Paste your browser cookie (or verify on iPhone/Android).',
+              : 'This site requires a Cloudflare browser check. Paste your browser cookie (or verify on Windows/iPhone/Android).',
           action: (
-            AidokuCookies.supportsNativeWebView ? 'Verify in WebView' : 'Set browser cookie',
+            AidokuCookies.supportsWebView ? 'Verify in WebView' : 'Set browser cookie',
             () => _openAidokuVerify(err.url),
           ),
         );

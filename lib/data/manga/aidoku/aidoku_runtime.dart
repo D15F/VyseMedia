@@ -612,6 +612,29 @@ class AidokuRuntime {
     try {
       await AidokuCookies.load();
       final session = AidokuCookies.forUri(uri);
+
+      // If this domain is already marked as WebView-backed (e.g. Cloudflare-verified),
+      // fetch directly through the real browser WebView so TLS & cookies match 100%.
+      if (req.method == 'GET' &&
+          AidokuCookies.supportsWebView &&
+          session?.useWebView == true) {
+        final wv = await AidokuCookies.fetchViaWebView(
+          rawUrl,
+          headers: req.headers.isEmpty ? null : req.headers,
+          timeout: req.timeout,
+        );
+        if (wv != null) {
+          req.statusCode = wv.statusCode;
+          req.responseHeaders = const {};
+          req.responseData = wv.bodyBytes;
+          req.finalUrl = wv.finalUrl;
+          if (wv.isCloudflare) {
+            _lastCloudflareUrl = wv.finalUrl;
+          }
+          return 0;
+        }
+      }
+
       final r = http.Request(req.method, uri);
       r.headers.addAll({
         'User-Agent': session?.userAgent ??
@@ -643,6 +666,23 @@ class AidokuRuntime {
       );
 
       if (_isCloudflareChallenge(response)) {
+        // Try a headless WebView fetch once: JS-only Cloudflare checks pass automatically
+        // in the real browser engine without interrupting the user.
+        if (req.method == 'GET' && AidokuCookies.supportsWebView) {
+          final wv = await AidokuCookies.fetchViaWebView(
+            rawUrl,
+            headers: req.headers.isEmpty ? null : req.headers,
+            timeout: req.timeout,
+          );
+          if (wv != null) {
+            req.statusCode = wv.statusCode;
+            req.responseData = wv.bodyBytes;
+            req.finalUrl = wv.finalUrl;
+            if (!wv.isCloudflare) {
+              return 0;
+            }
+          }
+        }
         _lastCloudflareUrl = req.finalUrl ?? rawUrl;
       }
       return 0;
