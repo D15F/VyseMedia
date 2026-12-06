@@ -173,6 +173,29 @@ class _MangaSourcesPageState extends State<MangaSourcesPage> {
                     ),
                   ),
                   const SliverToBoxAdapter(child: SizedBox(height: 18)),
+                  ValueListenableBuilder<List<AidokuSourceManifest>>(
+                    valueListenable: AidokuSources.installed,
+                    builder: (context, aidokuList, _) {
+                      final shownAidoku = [
+                        for (final a in aidokuList)
+                          if ((adult || a.contentRating < 2) &&
+                              (_lang == null || a.languages.any((l) => l.split('-').first == _lang)) &&
+                              (_find.isEmpty || a.name.toLowerCase().contains(_find) || a.id.toLowerCase().contains(_find)))
+                            a,
+                      ];
+                      if (shownAidoku.isEmpty) {
+                        return const SliverToBoxAdapter(child: SizedBox.shrink());
+                      }
+                      return SliverPadding(
+                        padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
+                        sliver: SliverList.separated(
+                          itemCount: shownAidoku.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 6),
+                          itemBuilder: (context, i) => _AidokuRow(manifest: shownAidoku[i]),
+                        ),
+                      );
+                    },
+                  ),
                   if (shown.isEmpty)
                     const SliverToBoxAdapter(child: EmptyState(icon: Icons.search_off_rounded, title: 'No site by that name', body: 'Try another name or language.'))
                   else
@@ -191,6 +214,64 @@ class _MangaSourcesPageState extends State<MangaSourcesPage> {
           ),
         ),
       ]),
+    );
+  }
+}
+
+class _AidokuRow extends StatelessWidget {
+  const _AidokuRow({required this.manifest});
+  final AidokuSourceManifest manifest;
+
+  @override
+  Widget build(BuildContext context) {
+    final about = [
+      'Aidoku',
+      manifest.languages.map(languageName).join(', '),
+      'v${manifest.version}',
+      if (manifest.contentRating >= 2) '18+',
+    ].join(' · ');
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 820),
+      child: Pressable(
+        onTap: () => Navigator.of(context).push(ShellRoute(child: MangaPage(aidoku: manifest))),
+        focusRadius: 12,
+        builder: (context, hovered, pressed) => AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: BoxDecoration(
+            color: hovered ? VyseColors.surfaceHi : VyseColors.surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: hovered ? VyseColors.accent.withValues(alpha: .6) : VyseColors.stroke),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.extension_rounded, size: 18, color: VyseColors.accent),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      manifest.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: VyseColors.text),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      about,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: VyseColors.textDim),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, size: 18, color: VyseColors.textDim),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

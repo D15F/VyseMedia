@@ -390,12 +390,14 @@ class _CallFrame {
 }
 
 class _Label {
-  final int arity;
+  final int arity; // values kept when branching to this label
+  final int endArity; // values kept when falling through `end`
   final int stackHeight;
   final int targetPc; // loop start or endPc + 1
   final bool isLoop;
   const _Label({
     required this.arity,
+    required this.endArity,
     required this.stackHeight,
     required this.targetPc,
     required this.isLoop,
@@ -710,6 +712,7 @@ class WasmInstance {
       labels: [
         _Label(
           arity: ft.results.length,
+          endArity: ft.results.length,
           stackHeight: stackBase,
           targetPc: body.code.length,
           isLoop: false,
@@ -735,6 +738,7 @@ class WasmInstance {
       var pc = frame.pc;
 
       // Run synchronously until a function return, call, or periodic yield.
+      frameLoop:
       while (pc < code.length) {
         if ((++steps & 0x3FFFF) == 0) {
           // Yield periodically to keep UI responsive on long WASM runs.
@@ -755,6 +759,7 @@ class WasmInstance {
             final info = frame.blocks[opPc]!;
             frame.labels.add(_Label(
               arity: info.resultCount,
+              endArity: info.resultCount,
               stackHeight: stack.length - info.paramCount,
               targetPc: info.endPc + 1,
               isLoop: false,
@@ -764,6 +769,7 @@ class WasmInstance {
             final info = frame.blocks[opPc]!;
             frame.labels.add(_Label(
               arity: info.paramCount,
+              endArity: info.resultCount,
               stackHeight: stack.length - info.paramCount,
               targetPc: pc,
               isLoop: true,
@@ -775,6 +781,7 @@ class WasmInstance {
             if (cond != 0) {
               frame.labels.add(_Label(
                 arity: info.resultCount,
+                endArity: info.resultCount,
                 stackHeight: stack.length - info.paramCount,
                 targetPc: info.endPc + 1,
                 isLoop: false,
@@ -782,6 +789,7 @@ class WasmInstance {
             } else if (info.elsePc != -1) {
               frame.labels.add(_Label(
                 arity: info.resultCount,
+                endArity: info.resultCount,
                 stackHeight: stack.length - info.paramCount,
                 targetPc: info.endPc + 1,
                 isLoop: false,
@@ -798,10 +806,10 @@ class WasmInstance {
             if (frame.labels.isEmpty) {
               // End of function
               pc = code.length;
-              break;
+              break frameLoop;
             }
-            if (stack.length > lbl.stackHeight + lbl.arity) {
-              final results = stack.sublist(stack.length - lbl.arity);
+            if (stack.length > lbl.stackHeight + lbl.endArity) {
+              final results = stack.sublist(stack.length - lbl.endArity);
               stack.length = lbl.stackHeight;
               stack.addAll(results);
             }
@@ -860,7 +868,7 @@ class WasmInstance {
                   : stack.sublist(stack.length - n);
               stack.length -= n;
               frames.add(_createFrame(calleeIdx, callArgs, stack.length));
-              break;
+              break frameLoop;
             }
           case 0x11: // call_indirect
             final typeIdx = _readUleb32(code, pc);
@@ -890,7 +898,7 @@ class WasmInstance {
               stack.addAll(vals);
             } else {
               frames.add(_createFrame(calleeIdx, callArgs, stack.length));
-              break;
+              break frameLoop;
             }
 
           // --- Parametric ---
