@@ -2,7 +2,15 @@ package com.vyse.vyse_tv
 
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.Dialog
 import android.content.ActivityNotFoundException
+import android.graphics.Color
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -626,6 +634,22 @@ class MainActivity : FlutterActivity() {
       }
     }
 
+    // VyseTV: native Android WebView dialog for Aidoku extension verification / cookies
+    MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/webview").setMethodCallHandler { call, result ->
+      if (call.method != "openAndCapture") {
+        result.notImplemented()
+        return@setMethodCallHandler
+      }
+      val url = call.argument<String>("url")
+      if (url.isNullOrBlank()) {
+        result.success(null)
+        return@setMethodCallHandler
+      }
+      runOnUiThread {
+        openAidokuWebViewDialog(url, result)
+      }
+    }
+
     // VyseTV: the updater hands a downloaded, checked APK to Android's own installer
     // (lib/data/updates/updater.dart). Android asks the person before anything is installed.
     MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/update").setMethodCallHandler { call, result ->
@@ -832,6 +856,93 @@ class MainActivity : FlutterActivity() {
       builder.setAutoEnterEnabled(autoEnterEnabled)
     }
     return builder.build()
+  }
+
+  private fun openAidokuWebViewDialog(url: String, result: MethodChannel.Result) {
+    var replied = false
+    fun reply(value: Any?) {
+      if (replied) return
+      replied = true
+      result.success(value)
+    }
+
+    val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+    val root = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setBackgroundColor(Color.parseColor("#0D0F18"))
+    }
+
+    val webView = WebView(this).apply {
+      settings.javaScriptEnabled = true
+      settings.domStorageEnabled = true
+      settings.databaseEnabled = true
+      webViewClient = WebViewClient()
+    }
+    val cm = CookieManager.getInstance()
+    cm.setAcceptCookie(true)
+    cm.setAcceptThirdPartyCookies(webView, true)
+
+    val host = try { android.net.Uri.parse(url).host ?: "Verify" } catch (_: Exception) { "Verify" }
+    val bar = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      setBackgroundColor(Color.parseColor("#161925"))
+      setPadding(16, 12, 16, 12)
+      gravity = android.view.Gravity.CENTER_VERTICAL
+    }
+    val cancelBtn = Button(this).apply {
+      text = "Cancel"
+      setOnClickListener {
+        dialog.dismiss()
+        reply(null)
+      }
+    }
+    val titleView = TextView(this).apply {
+      text = host
+      setTextColor(Color.WHITE)
+      textSize = 15f
+      setPadding(16, 0, 16, 0)
+      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    val doneBtn = Button(this).apply {
+      text = "Done"
+      setOnClickListener {
+        cm.flush()
+        val finalUrl = webView.url ?: url
+        val cookies = cm.getCookie(finalUrl) ?: cm.getCookie(url) ?: ""
+        val ua = webView.settings.userAgentString ?: ""
+        dialog.dismiss()
+        reply(mapOf("cookies" to cookies, "userAgent" to ua, "url" to finalUrl))
+      }
+    }
+    bar.addView(cancelBtn)
+    bar.addView(titleView)
+    bar.addView(doneBtn)
+
+    root.addView(
+      bar,
+      LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ),
+    )
+    root.addView(
+      webView,
+      LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        0,
+        1f,
+      ),
+    )
+
+    dialog.setContentView(root)
+    dialog.setOnCancelListener { reply(null) }
+    dialog.setOnDismissListener {
+      webView.stopLoading()
+      webView.destroy()
+      reply(null)
+    }
+    dialog.show()
+    webView.loadUrl(url)
   }
 
   /** Audiobooks' own mpv audio core (upstream ships one; VyseTV needs two). */

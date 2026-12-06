@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../net.dart';
 import '../../../models/manga/manga.dart';
 import '../../../models/manga/manga_chapter.dart';
+import 'aidoku_cookies.dart';
 import 'aidoku_models.dart';
 import 'aidoku_runtime.dart';
 
@@ -413,9 +414,21 @@ abstract final class AidokuSources {
 
   static void _cacheCoverHeaders(AidokuSourceManifest manifest, String? cover) {
     if (cover == null || cover.isEmpty) return;
+    final h = <String, String>{};
     final base = manifest.baseUrl;
-    if (base != null && base.isNotEmpty && !_imageHeaders.containsKey(cover)) {
-      _imageHeaders[cover] = {'Referer': base.endsWith('/') ? base : '$base/'};
+    if (base != null && base.isNotEmpty) {
+      h['Referer'] = base.endsWith('/') ? base : '$base/';
+    }
+    final uri = Uri.tryParse(cover);
+    final session = uri != null ? AidokuCookies.forUri(uri) : null;
+    if (session != null) {
+      if (session.cookies.isNotEmpty) h['Cookie'] = session.cookies;
+      if (session.userAgent != null && session.userAgent!.isNotEmpty) {
+        h['User-Agent'] = session.userAgent!;
+      }
+    }
+    if (h.isNotEmpty) {
+      _imageHeaders[cover] = h;
     }
   }
 

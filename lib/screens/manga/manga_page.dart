@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
+import '../../data/manga/aidoku/aidoku_cookies.dart';
 import '../../data/manga/aidoku/aidoku_models.dart';
+import '../../data/manga/aidoku/aidoku_runtime.dart' show AidokuCloudflareError;
 import '../../data/manga/aidoku/aidoku_sources.dart';
 import '../../data/manga/manga_folders.dart';
 import '../../data/manga/manga_library.dart';
@@ -345,6 +347,12 @@ class _MangaPageState extends State<MangaPage> {
                             onTap: () => MangaSites.togglePin(site),
                           ),
                         )
+                      : aidoku != null && aidoku.baseUrl != null
+                      ? PillButton(
+                          label: AidokuCookies.supportsNativeWebView ? 'WebView' : 'Cookies',
+                          icon: Icons.public_rounded,
+                          onTap: () => _openAidokuVerify(aidoku.baseUrl!),
+                        )
                       : null,
                 ),
               ),
@@ -563,8 +571,111 @@ class _MangaPageState extends State<MangaPage> {
     );
   }
 
+  Future<void> _openAidokuVerify(String url) async {
+    if (AidokuCookies.supportsNativeWebView) {
+      final session = await AidokuCookies.openNativeWebView(url);
+      if (session != null && mounted) _reset();
+      return;
+    }
+    await AidokuCookies.load();
+    if (!mounted) return;
+    final uri = Uri.tryParse(url);
+    final existing = uri != null ? AidokuCookies.forUri(uri) : null;
+    final cookieCtrl = TextEditingController(text: existing?.cookies ?? '');
+    final uaCtrl = TextEditingController(text: existing?.userAgent ?? '');
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: VyseColors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(color: VyseColors.stroke),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Browser cookies · ${uri?.host ?? url}',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: VyseColors.text),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Open $url in your browser, pass the Cloudflare check, then paste the Cookie header (e.g. cf_clearance=...) and matching User-Agent below.',
+                  style: TextStyle(fontSize: 13, color: VyseColors.textDim, height: 1.4),
+                ),
+                const SizedBox(height: 14),
+                VyseSearchField(controller: cookieCtrl, hint: 'cf_clearance=...; ...'),
+                const SizedBox(height: 10),
+                VyseSearchField(controller: uaCtrl, hint: 'User-Agent (optional, must match browser)'),
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (existing != null) ...[
+                      PillButton(
+                        label: 'Clear',
+                        icon: Icons.delete_outline_rounded,
+                        onTap: () async {
+                          await AidokuCookies.clearForUrl(url);
+                          if (ctx.mounted) Navigator.of(ctx).pop(true);
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    PillButton(
+                      label: 'Cancel',
+                      icon: Icons.close_rounded,
+                      onTap: () => Navigator.of(ctx).pop(false),
+                    ),
+                    const SizedBox(width: 8),
+                    PillButton(
+                      label: 'Save',
+                      icon: Icons.check_rounded,
+                      primary: true,
+                      onTap: () async {
+                        await AidokuCookies.saveForUrl(
+                          url,
+                          cookies: cookieCtrl.text,
+                          userAgent: uaCtrl.text,
+                        );
+                        if (ctx.mounted) Navigator.of(ctx).pop(true);
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    cookieCtrl.dispose();
+    uaCtrl.dispose();
+    if (saved == true && mounted) _reset();
+  }
+
   Widget _footer() {
     if (_error != null) {
+      final err = _error;
+      if (err is AidokuCloudflareError) {
+        return EmptyState(
+          icon: Icons.verified_user_outlined,
+          title: 'Cloudflare check required',
+          body: AidokuCookies.supportsNativeWebView
+              ? 'Open the site in WebView, complete the verification check, and tap Done.'
+              : 'This site requires a Cloudflare browser check. Paste your browser cookie (or verify on iPhone/Android).',
+          action: (
+            AidokuCookies.supportsNativeWebView ? 'Verify in WebView' : 'Set browser cookie',
+            () => _openAidokuVerify(err.url),
+          ),
+        );
+      }
       return EmptyState(
         icon: Icons.wifi_off_rounded,
         title: "Couldn't load manga",

@@ -3,11 +3,13 @@ import Flutter
 import GameController
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var gamepads: Gamepads?
   private var backupFiles: BackupFilesChannel?
+  private var aidokuWebView: AidokuWebViewChannel?
 
   override func application(
     _ application: UIApplication,
@@ -52,6 +54,10 @@ import UniformTypeIdentifiers
     // VyseTV: Mihon / Tachiyomi backup import & export through the iOS Files picker
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VyseBackupFiles") {
       backupFiles = BackupFilesChannel(messenger: registrar.messenger())
+    }
+    // VyseTV: native WKWebView sheet for Aidoku extension verification / cookies
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VyseAidokuWebView") {
+      aidokuWebView = AidokuWebViewChannel(messenger: registrar.messenger())
     }
   }
 }
@@ -281,6 +287,121 @@ final class BackupFilesChannel: NSObject, UIDocumentPickerDelegate {
       reply?(["name": url.lastPathComponent, "bytes": FlutterStandardTypedData(bytes: data)])
     } catch {
       reply?(FlutterError(code: "READ_FAILED", message: error.localizedDescription, details: nil))
+    }
+  }
+}
+
+/// Interactive WKWebView modal on the `vyse/webview` channel so the user can complete
+/// Cloudflare browser checks or site logins and return the resulting cookies + User-Agent.
+final class AidokuWebViewChannel: NSObject {
+  private let channel: FlutterMethodChannel
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "vyse/webview", binaryMessenger: messenger)
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow } ?? scenes.first?.windows.first
+    var vc = window?.rootViewController
+    while let presented = vc?.presentedViewController {
+      vc = presented
+    }
+    return vc
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard call.method == "openAndCapture",
+          let args = call.arguments as? [String: Any],
+          let urlStr = args["url"] as? String,
+          let url = URL(string: urlStr) else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    DispatchQueue.main.async {
+      guard let presenter = self.topViewController() else {
+        result(nil)
+        return
+      }
+      let controller = AidokuWebViewController(url: url, onComplete: result)
+      let nav = UINavigationController(rootViewController: controller)
+      nav.modalPresentationStyle = .pageSheet
+      presenter.present(nav, animated: true)
+    }
+  }
+}
+
+private final class AidokuWebViewController: UIViewController {
+  private let initialUrl: URL
+  private var onComplete: FlutterResult?
+  private var webView: WKWebView!
+
+  init(url: URL, onComplete: @escaping FlutterResult) {
+    self.initialUrl = url
+    self.onComplete = onComplete
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    title = initialUrl.host ?? "Verify"
+    view.backgroundColor = .systemBackground
+
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .default()
+    webView = WKWebView(frame: view.bounds, configuration: config)
+    webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    view.addSubview(webView)
+
+    navigationItem.leftBarButtonItem = UIBarButtonItem(
+      barButtonSystemItem: .cancel,
+      target: self,
+      action: #selector(didCancel)
+    )
+    navigationItem.rightBarButtonItem = UIBarButtonItem(
+      title: "Done",
+      style: .done,
+      target: self,
+      action: #selector(didFinish)
+    )
+    webView.load(URLRequest(url: initialUrl))
+  }
+
+  @objc private func didCancel() {
+    let cb = onComplete
+    onComplete = nil
+    dismiss(animated: true) { cb?(nil) }
+  }
+
+  @objc private func didFinish() {
+    let cb = onComplete
+    onComplete = nil
+    let currentUrl = webView.url ?? initialUrl
+    let targetHost = (currentUrl.host ?? initialUrl.host ?? "").lowercased()
+    webView.evaluateJavaScript("navigator.userAgent") { [weak self] uaVal, _ in
+      let ua = (uaVal as? String) ?? ""
+      WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+        let matched = cookies.filter { c in
+          let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+          return !dom.isEmpty && (targetHost == dom || targetHost.hasSuffix(".\(dom)"))
+        }
+        let cookieStr = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        DispatchQueue.main.async {
+          self?.dismiss(animated: true) {
+            cb?([
+              "cookies": cookieStr,
+              "userAgent": ua,
+              "url": currentUrl.absoluteString,
+            ])
+          }
+        }
+      }
     }
   }
 }

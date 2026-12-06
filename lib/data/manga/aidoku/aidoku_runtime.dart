@@ -7,6 +7,7 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import '../../net.dart';
+import 'aidoku_cookies.dart';
 import 'aidoku_models.dart';
 import 'postcard.dart';
 import 'wasm_vm.dart';
@@ -17,6 +18,14 @@ class AidokuRuntimeError implements Exception {
   const AidokuRuntimeError(this.message);
   @override
   String toString() => 'AidokuRuntimeError: $message';
+}
+
+/// Error thrown when an Aidoku extension hits a Cloudflare browser challenge.
+class AidokuCloudflareError implements Exception {
+  final String url;
+  const AidokuCloudflareError(this.url);
+  @override
+  String toString() => 'Blocked by Cloudflare verification ($url)';
 }
 
 class _NetRequestObj {
@@ -78,6 +87,7 @@ class AidokuRuntime {
   final Map<int, Object> _handles = {};
   int _nextRid = 1;
   Future<void> _mutex = Future<void>.value();
+  String? _lastCloudflareUrl;
 
   AidokuRuntime._({
     required this.manifest,
@@ -195,6 +205,7 @@ class AidokuRuntime {
     int page = 1,
   }) =>
       _synchronized(() async {
+        _lastCloudflareUrl = null;
         if (!_wasm.hasExport('get_manga_list')) {
           return _searchUnsafe(null, page: page);
         }
@@ -204,7 +215,17 @@ class AidokuRuntime {
         try {
           final res = await _wasm.call('get_manga_list', [rid, page]);
           final bytes = await _consumeResult((res.first as int).toSigned(32));
-          return AidokuMangaPageResult.decode(PostcardReader(bytes));
+          final parsed = AidokuMangaPageResult.decode(PostcardReader(bytes));
+          if (parsed.entries.isEmpty && _lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          return parsed;
+        } catch (e) {
+          if (e is AidokuCloudflareError) rethrow;
+          if (_lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          rethrow;
         } finally {
           _destroyHandle(rid);
         }
@@ -214,6 +235,7 @@ class AidokuRuntime {
       _synchronized(() => _searchUnsafe(query, page: page));
 
   Future<AidokuMangaPageResult> _searchUnsafe(String? query, {int page = 1}) async {
+    _lastCloudflareUrl = null;
     final qRid = (query == null || query.trim().isEmpty)
         ? -1
         : _allocString(query.trim());
@@ -222,7 +244,17 @@ class AidokuRuntime {
     try {
       final res = await _wasm.call('get_search_manga_list', [qRid, page, fRid]);
       final bytes = await _consumeResult((res.first as int).toSigned(32));
-      return AidokuMangaPageResult.decode(PostcardReader(bytes));
+      final parsed = AidokuMangaPageResult.decode(PostcardReader(bytes));
+      if (parsed.entries.isEmpty && _lastCloudflareUrl != null) {
+        throw AidokuCloudflareError(_lastCloudflareUrl!);
+      }
+      return parsed;
+    } catch (e) {
+      if (e is AidokuCloudflareError) rethrow;
+      if (_lastCloudflareUrl != null) {
+        throw AidokuCloudflareError(_lastCloudflareUrl!);
+      }
+      rethrow;
     } finally {
       if (qRid >= 0) _destroyHandle(qRid);
       _destroyHandle(fRid);
@@ -235,6 +267,7 @@ class AidokuRuntime {
     bool needsChapters = true,
   }) =>
       _synchronized(() async {
+        _lastCloudflareUrl = null;
         final w = PostcardWriter();
         manga.encode(w);
         final rid = _allocBytes(w.toBytes());
@@ -245,7 +278,19 @@ class AidokuRuntime {
             needsChapters ? 1 : 0,
           ]);
           final bytes = await _consumeResult((res.first as int).toSigned(32));
-          return AidokuManga.decode(PostcardReader(bytes));
+          final updated = AidokuManga.decode(PostcardReader(bytes));
+          if (needsChapters &&
+              (updated.chapters == null || updated.chapters!.isEmpty) &&
+              _lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          return updated;
+        } catch (e) {
+          if (e is AidokuCloudflareError) rethrow;
+          if (_lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          rethrow;
         } finally {
           _destroyHandle(rid);
         }
@@ -256,6 +301,7 @@ class AidokuRuntime {
     AidokuChapter chapter,
   ) =>
       _synchronized(() async {
+        _lastCloudflareUrl = null;
         final mw = PostcardWriter();
         manga.encode(mw);
         final cw = PostcardWriter();
@@ -266,7 +312,17 @@ class AidokuRuntime {
           final res = await _wasm.call('get_page_list', [mRid, cRid]);
           final bytes = await _consumeResult((res.first as int).toSigned(32));
           final r = PostcardReader(bytes);
-          return r.readList(() => AidokuPage.decode(r));
+          final pages = r.readList(() => AidokuPage.decode(r));
+          if (pages.isEmpty && _lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          return pages;
+        } catch (e) {
+          if (e is AidokuCloudflareError) rethrow;
+          if (_lastCloudflareUrl != null) {
+            throw AidokuCloudflareError(_lastCloudflareUrl!);
+          }
+          rethrow;
         } finally {
           _destroyHandle(mRid);
           _destroyHandle(cRid);
@@ -278,12 +334,22 @@ class AidokuRuntime {
     Map<String, String>? context,
   }) =>
       _synchronized(() async {
+        await AidokuCookies.load();
+        final out = <String, String>{};
+        final uri = Uri.tryParse(url);
+        final session = uri != null ? AidokuCookies.forUri(uri) : null;
+        if (session != null) {
+          if (session.cookies.isNotEmpty) out['Cookie'] = session.cookies;
+          if (session.userAgent != null && session.userAgent!.isNotEmpty) {
+            out['User-Agent'] = session.userAgent!;
+          }
+        }
         if (!_wasm.hasExport('get_image_request')) {
           final base = manifest.baseUrl;
           if (base != null && base.isNotEmpty) {
-            return {'Referer': base.endsWith('/') ? base : '$base/'};
+            out['Referer'] = base.endsWith('/') ? base : '$base/';
           }
-          return const {};
+          return out;
         }
         final uw = PostcardWriter()..writeString(url);
         final uRid = _allocBytes(uw.toBytes());
@@ -298,15 +364,15 @@ class AidokuRuntime {
           final reqRid = PostcardReader(bytes).readVarInt32();
           final obj = _handles.remove(reqRid);
           if (obj is _NetRequestObj) {
-            return Map<String, String>.from(obj.headers);
+            out.addAll(obj.headers);
           }
-          return const {};
+          return out;
         } catch (_) {
           final base = manifest.baseUrl;
           if (base != null && base.isNotEmpty) {
-            return {'Referer': base.endsWith('/') ? base : '$base/'};
+            out.putIfAbsent('Referer', () => base.endsWith('/') ? base : '$base/');
           }
-          return const {};
+          return out;
         } finally {
           _destroyHandle(uRid);
           if (cRid >= 0) _destroyHandle(cRid);
@@ -544,12 +610,23 @@ class AidokuRuntime {
     if (uri == null || !uri.hasScheme) return -4;
 
     try {
+      await AidokuCookies.load();
+      final session = AidokuCookies.forUri(uri);
       final r = http.Request(req.method, uri);
       r.headers.addAll({
-        'User-Agent':
+        'User-Agent': session?.userAgent ??
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         ...req.headers,
       });
+      if (session != null && session.cookies.isNotEmpty) {
+        final existing = r.headers['Cookie'] ?? r.headers['cookie'];
+        r.headers['Cookie'] = (existing != null && existing.isNotEmpty)
+            ? '$existing; ${session.cookies}'
+            : session.cookies;
+        if (session.userAgent != null && session.userAgent!.isNotEmpty) {
+          r.headers['User-Agent'] = session.userAgent!;
+        }
+      }
       if (req.body != null) {
         r.bodyBytes = req.body!;
       }
@@ -559,10 +636,34 @@ class AidokuRuntime {
       req.responseHeaders = response.headers;
       req.responseData = response.bodyBytes;
       req.finalUrl = response.request?.url.toString() ?? rawUrl;
+
+      await AidokuCookies.captureResponseCookies(
+        response.request?.url ?? uri,
+        response.headers['set-cookie'],
+      );
+
+      if (_isCloudflareChallenge(response)) {
+        _lastCloudflareUrl = req.finalUrl ?? rawUrl;
+      }
       return 0;
     } catch (_) {
       return -10;
     }
+  }
+
+  static bool _isCloudflareChallenge(http.Response res) {
+    if (res.statusCode != 403 && res.statusCode != 503) return false;
+    final mitigated = (res.headers['cf-mitigated'] ?? '').toLowerCase();
+    if (mitigated.contains('challenge')) return true;
+    final server = (res.headers['server'] ?? '').toLowerCase();
+    if (!server.contains('cloudflare')) return false;
+    final snippet = utf8.decode(
+      res.bodyBytes.length > 4096 ? res.bodyBytes.sublist(0, 4096) : res.bodyBytes,
+      allowMalformed: true,
+    );
+    return snippet.contains('challenges.cloudflare.com') ||
+        snippet.contains('Just a moment') ||
+        snippet.contains('_cf_chl_opt');
   }
 
   Map<String, WasmHostFunc> _buildHtmlImports() {
