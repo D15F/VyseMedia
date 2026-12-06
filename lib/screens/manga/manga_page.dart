@@ -574,7 +574,7 @@ class _MangaPageState extends State<MangaPage> {
   Future<void> _openAidokuVerify(String url) async {
     if (AidokuCookies.supportsNativeWebView) {
       final session = await AidokuCookies.openNativeWebView(url);
-      if (session != null && mounted) _reset();
+      if (session != null && mounted) _restart();
       return;
     }
     await AidokuCookies.load();
@@ -657,7 +657,7 @@ class _MangaPageState extends State<MangaPage> {
     );
     cookieCtrl.dispose();
     uaCtrl.dispose();
-    if (saved == true && mounted) _reset();
+    if (saved == true && mounted) _restart();
   }
 
   Widget _footer() {
