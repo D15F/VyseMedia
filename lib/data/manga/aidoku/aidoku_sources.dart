@@ -494,7 +494,7 @@ abstract final class AidokuSources {
     final input = AidokuManga(
       key: parsed.mangaKey,
       title: m.title,
-      cover: m.cover,
+      cover: m.coverNormal ?? m.coverSmall,
       url: m.url,
     );
     final updated = await rt.getMangaUpdate(
@@ -511,14 +511,9 @@ abstract final class AidokuSources {
         MangaChapter(
           id: _chapterId(parsed.sourceId, parsed.mangaKey, c.key),
           rawName: c.displayName(),
+          name: c.title,
           url: c.url ?? c.key,
           number: c.chapterNumber,
-          date: c.dateUploaded != null
-              ? DateTime.fromMillisecondsSinceEpoch(
-                  c.dateUploaded! * 1000,
-                  isUtc: true,
-                ).toIso8601String().split('T').first
-              : null,
         ),
       );
     }

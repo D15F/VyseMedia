@@ -441,7 +441,7 @@ class _AidokuExtensionsPageState extends State<AidokuExtensionsPage> {
                                 FilterChipPill(
                                   label: adult ? '18+ shown' : 'Show 18+',
                                   selected: adult,
-                                  onTap: MangaSites.toggleAdult,
+                                  onTap: () => MangaSites.setAdult(!adult),
                                 ),
                               ],
                             ),
