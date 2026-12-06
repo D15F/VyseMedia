@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
+import '../../data/manga/aidoku/aidoku_models.dart';
+import '../../data/manga/aidoku/aidoku_sources.dart';
 import '../../data/manga/manga_folders.dart';
 import '../../data/manga/manga_library.dart';
 import '../../data/manga/plugin_comics.dart';
@@ -34,7 +36,7 @@ Future<void> openManga(BuildContext context, Manga m, {String? heroTag}) =>
 /// (one of Sources) or [builtIn]: its lists (as the chips), its search, and the grid of the list
 /// picked.
 class MangaPage extends StatefulWidget {
-  const MangaPage({super.key, this.initialTag, this.source, this.site, this.builtIn = false, this.initialQuery});
+  const MangaPage({super.key, this.initialTag, this.source, this.site, this.aidoku, this.builtIn = false, this.initialQuery});
 
   /// The built-in source on its own (its slider's See all): its tags and its endless grid.
   final bool builtIn;
@@ -50,6 +52,9 @@ class MangaPage extends StatefulWidget {
 
   /// One of the manga sites (Sources), browsed on its own.
   final MangaSite? site;
+
+  /// One of your installed Aidoku extensions, browsed on its own.
+  final AidokuSourceManifest? aidoku;
 
   @override
   State<MangaPage> createState() => _MangaPageState();
@@ -76,6 +81,7 @@ class _MangaPageState extends State<MangaPage> {
     MangaFavorites.load();
     MangaFolders.load();
     MangaSites.load();
+    AidokuSources.load();
     if (_query.isNotEmpty) _text.text = _query;
     _text.addListener(_onTyped);
     _scroll.addListener(() {
@@ -89,7 +95,7 @@ class _MangaPageState extends State<MangaPage> {
   }
 
   /// The Manga tab itself: every source's slider (none picked, no tag).
-  bool get _home => widget.source == null && widget.site == null && !widget.builtIn && _tag == null;
+  bool get _home => widget.source == null && widget.site == null && widget.aidoku == null && !widget.builtIn && _tag == null;
 
   // ---- a search of every source: a slider of each one's finds, as they come ----
 
@@ -105,6 +111,16 @@ class _MangaPageState extends State<MangaPage> {
       _asked = 0;
     });
     final providers = [..._providers(context, searching: true)];
+    // installed Aidoku extensions' searches too
+    try {
+      await AidokuSources.load();
+      final adult = MangaSites.adult.value;
+      for (final a in AidokuSources.installed.value) {
+        if (adult || a.contentRating < 2) {
+          providers.insert(1, _Provider.aidoku(a));
+        }
+      }
+    } catch (_) {}
     // your comic plugins' searches too
     try {
       final plugins = await PluginComics.sources();
@@ -196,7 +212,12 @@ class _MangaPageState extends State<MangaPage> {
     try {
       final s = widget.source;
       final site = widget.site;
-      final batch = site != null
+      final aidoku = widget.aidoku;
+      final batch = aidoku != null
+          ? (_query.isNotEmpty
+                ? await AidokuSources.search(aidoku, _query, page: _page)
+                : await AidokuSources.browse(aidoku, listing: _aidokuList(aidoku), page: _page))
+          : site != null
           ? (_query.isNotEmpty
                 ? (site.searchable ? await SiteComics.search(site, _query, page: _page) : const <Manga>[])
                 : await SiteComics.page(site, _siteList(site), page: _page))
@@ -230,6 +251,15 @@ class _MangaPageState extends State<MangaPage> {
   /// A site's list on show: the chip picked, else its first.
   String _siteList(MangaSite s) => s.lists.contains(_tag) ? _tag! : s.lists.first;
 
+  /// An Aidoku extension's listing on show: the chip picked, else its first (or null for default).
+  AidokuListing? _aidokuList(AidokuSourceManifest a) {
+    if (a.listings.isEmpty) return null;
+    for (final l in a.listings) {
+      if (l.name == _tag) return l;
+    }
+    return a.listings.first;
+  }
+
   @override
   Widget build(BuildContext context) {
     final ff = Layout.of(context);
@@ -245,10 +275,23 @@ class _MangaPageState extends State<MangaPage> {
     final browsing = _query.isEmpty;
     final source = widget.source;
     final site = widget.site;
-    // (a comic plugin's or a site's lists are its chips, the first picked to start with; no "All")
-    final tags = site != null ? (site.lists.length > 1 ? site.lists : const <String>[]) : source != null ? [for (final c in source.shelves) c.name] : MangaService.availableTags;
-    final all = source == null && site == null;
-    final picked = site != null ? _siteList(site) : source != null ? _list(source).name : _tag;
+    final aidoku = widget.aidoku;
+    // (a comic plugin's, site's, or Aidoku extension's lists are its chips, the first picked to start with; no "All")
+    final tags = aidoku != null
+        ? (aidoku.listings.length > 1 ? [for (final l in aidoku.listings) l.name] : const <String>[])
+        : site != null
+        ? (site.lists.length > 1 ? site.lists : const <String>[])
+        : source != null
+        ? [for (final c in source.shelves) c.name]
+        : MangaService.availableTags;
+    final all = source == null && site == null && aidoku == null;
+    final picked = aidoku != null
+        ? _aidokuList(aidoku)?.name
+        : site != null
+        ? _siteList(site)
+        : source != null
+        ? _list(source).name
+        : _tag;
 
     return ColoredBox(
       color: VyseColors.bg,
@@ -261,8 +304,10 @@ class _MangaPageState extends State<MangaPage> {
               padding: EdgeInsets.fromLTRB(inset, top, right, 18),
               sliver: SliverToBoxAdapter(
                 child: SectionHeader(
-                  title: site?.name ?? source?.name ?? _tag ?? (widget.builtIn ? _builtInName : 'Manga'),
-                  subtitle: site != null
+                  title: aidoku?.name ?? site?.name ?? source?.name ?? _tag ?? (widget.builtIn ? _builtInName : 'Manga'),
+                  subtitle: aidoku != null
+                      ? 'Aidoku extension · ${aidoku.languages.map(languageName).join(', ')} · v${aidoku.version}'
+                      : site != null
                       ? '${languageName(site.lang)} · ${site.id}'
                       : widget.builtIn && _tag == null
                       ? 'Built in · weebcentral.com'
@@ -436,6 +481,7 @@ class _MangaPageState extends State<MangaPage> {
         SliverToBoxAdapter(
           child: _providerShelf(context, _providers(context).first, coverW),
         ),
+        SliverToBoxAdapter(child: _AidokuShelves(coverW: coverW)),
         SliverToBoxAdapter(child: _PluginShelves(coverW: coverW)),
         ValueListenableBuilder<List<String>>(
           valueListenable: MangaSites.pinned,
@@ -611,6 +657,49 @@ class _FavoritesShelf extends StatelessWidget {
 /// Your comic plugins on the Manga page: a shelf of each one's first list, ending in a card that
 /// opens all of its lists. A plugin that finds nothing, or fails, isn't shown. (A search asks
 /// them with every other source.)
+/// Installed Aidoku extensions' shelves on the Manga page.
+class _AidokuShelves extends StatelessWidget {
+  const _AidokuShelves({required this.coverW});
+  final double coverW;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+        valueListenable: MangaSites.adult,
+        builder: (context, adult, _) => ValueListenableBuilder<List<AidokuSourceManifest>>(
+          valueListenable: AidokuSources.installed,
+          builder: (context, list, _) {
+            final shown = [for (final a in list) if (adult || a.contentRating < 2) a];
+            if (shown.isEmpty) return const SizedBox.shrink();
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final a in shown)
+                  Shelf<Object>(
+                    key: ValueKey('aidoku/${a.id}/v${a.version}'),
+                    title: '${a.name} · ${a.listings.isEmpty ? 'Browse' : a.listings.first.name}',
+                    hideOnError: true,
+                    load: () async {
+                      final l = await AidokuSources.browse(a);
+                      return l.isEmpty ? const <Object>[] : <Object>[...l.take(19), a];
+                    },
+                    itemWidth: coverW,
+                    itemHeight: coverW * 1.5 + 38,
+                    itemBuilder: (context, item, _) => switch (item) {
+                      final Manga m => MangaCard(
+                          manga: m,
+                          heroTag: 'manga/aidoku/${a.id}/${m.id}',
+                          onTap: () => openManga(context, m, heroTag: 'manga/aidoku/${a.id}/${m.id}'),
+                        ),
+                      _ => _SeeAll(open: () => MangaPage(aidoku: a), width: coverW, height: coverW * 1.5),
+                    },
+                  ),
+              ],
+            );
+          },
+        ),
+      );
+}
+
 class _PluginShelves extends StatelessWidget {
   const _PluginShelves({required this.coverW});
   final double coverW;
@@ -699,6 +788,15 @@ class _Provider {
         latest: () => SiteComics.page(s, s.lists.first),
         search: s.searchable ? (q) => SiteComics.search(s, q) : null,
         open: (q) => MangaPage(site: s, initialQuery: q),
+      );
+
+  factory _Provider.aidoku(AidokuSourceManifest a) => _Provider(
+        key: 'aidoku/${a.id}',
+        name: a.name,
+        list: a.listings.isEmpty ? 'Browse' : a.listings.first.name,
+        latest: () => AidokuSources.browse(a),
+        search: (q) => AidokuSources.search(a, q),
+        open: (q) => MangaPage(aidoku: a, initialQuery: q),
       );
 
   factory _Provider.plugin(ComicSource c) => _Provider(

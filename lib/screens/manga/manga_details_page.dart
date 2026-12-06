@@ -8,6 +8,7 @@ import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
 import '../../core/lean.dart';
+import '../../data/manga/aidoku/aidoku_sources.dart';
 import '../../data/manga/manga_folders.dart';
 import '../../data/manga/manga_library.dart';
 import '../../data/manga/manga_source_match.dart';
@@ -68,7 +69,11 @@ class _MangaDetailsPageState extends State<MangaDetailsPage> {
     final target = MangaFavorites.linkedOf(widget.manga.id) ?? widget.manga;
     if (MangaSourceMatch.isImported(target.id) || _lastFetchedTargetId == target.id) return;
     _lastFetchedTargetId = target.id;
-    if (PluginComics.isPlugin(target.id)) {
+    if (AidokuSources.isAidoku(target.id)) {
+      AidokuSources.series(target).then((x) {
+        if (mounted) setState(() => _m = _enrich(_m, x.manga));
+      }, onError: (Object _) {});
+    } else if (PluginComics.isPlugin(target.id)) {
       PluginComics.series(target).then((x) {
         if (mounted) setState(() => _m = _enrich(_m, x.manga));
       }, onError: (Object _) {});

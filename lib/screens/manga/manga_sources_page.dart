@@ -3,11 +3,14 @@ import 'package:flutter/material.dart';
 import '../../core/layout.dart';
 import '../../core/nav.dart';
 import '../../core/theme.dart';
+import '../../data/manga/aidoku/aidoku_models.dart';
+import '../../data/manga/aidoku/aidoku_sources.dart';
 import '../../data/manga/sites/manga_site.dart';
 import '../../data/manga/sites/site_list.dart';
 import '../../widgets/common.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
+import 'aidoku_extensions_page.dart';
 import 'manga_page.dart';
 
 /// A language code's name: en English, pt-BR Portuguese...
@@ -52,6 +55,7 @@ class _MangaSourcesPageState extends State<MangaSourcesPage> {
   void initState() {
     super.initState();
     MangaSites.load();
+    AidokuSources.load();
     _text.addListener(() {
       final t = _text.text.trim().toLowerCase();
       if (t != _find) setState(() => _find = t);
@@ -99,9 +103,46 @@ class _MangaSourcesPageState extends State<MangaSourcesPage> {
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(inset, top, right, 18),
                     sliver: SliverToBoxAdapter(
-                      child: SectionHeader(title: 'Sources', subtitle: '${MangaSites.all.where((s) => adult || !s.nsfw).length} manga sites, each a slider on the Manga page. Pin one to put it first.'),
+                      child: SectionHeader(
+                        title: 'Sources',
+                        subtitle: '${MangaSites.all.where((s) => adult || !s.nsfw).length} manga sites, each a slider on the Manga page. Pin one to put it first.',
+                        trailing: phone
+                            ? null
+                            : ValueListenableBuilder<List<AidokuSourceManifest>>(
+                                valueListenable: AidokuSources.installed,
+                                builder: (context, installed, _) => PillButton(
+                                  label: installed.isEmpty
+                                      ? 'Aidoku Extensions'
+                                      : 'Aidoku Extensions · ${installed.length}',
+                                  icon: Icons.extension_rounded,
+                                  onTap: () => openAidokuExtensions(context),
+                                ),
+                              ),
+                      ),
                     ),
                   ),
+                  if (phone)
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
+                      sliver: SliverToBoxAdapter(
+                        child: ValueListenableBuilder<List<AidokuSourceManifest>>(
+                          valueListenable: AidokuSources.installed,
+                          builder: (context, installed, _) => Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              PillButton(
+                                label: installed.isEmpty
+                                    ? 'Aidoku Extensions'
+                                    : 'Aidoku Extensions · ${installed.length}',
+                                icon: Icons.extension_rounded,
+                                onTap: () => openAidokuExtensions(context),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(inset, 0, right, 14),
                     sliver: SliverToBoxAdapter(

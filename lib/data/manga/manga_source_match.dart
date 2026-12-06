@@ -9,6 +9,7 @@ import 'package:string_similarity/string_similarity.dart';
 
 import '../../models/manga/manga.dart';
 import '../../models/manga/manga_chapter.dart';
+import 'aidoku/aidoku_sources.dart';
 import 'manga_library.dart';
 import 'plugin_comics.dart';
 import 'sites/manga_site.dart';
@@ -51,6 +52,9 @@ abstract final class MangaSourceMatch {
   /// Human-readable source label for a concrete source [Manga] without dereferencing links.
   static String directSourceLabel(Manga target) {
     if (isImported(target.id)) return 'Unmatched';
+    if (AidokuSources.isAidoku(target.id)) {
+      return target.type?.isNotEmpty == true ? target.type! : AidokuSources.sourceNameOf(target.id);
+    }
     if (PluginComics.isPlugin(target.id)) return target.type?.isNotEmpty == true ? target.type! : 'Plugin';
     if (MangaSites.isSite(target.id)) return MangaSites.resolve(target.id)?.site.name ?? 'Manga Site';
     return 'WeebCentral';
@@ -150,7 +154,9 @@ abstract final class MangaSourceMatch {
   /// Fetches chapters directly from [sourceManga]'s underlying engine without link indirection.
   static Future<List<MangaChapter>> rawChaptersOf(Manga sourceManga) {
     if (debugRawChapters != null) return debugRawChapters!(sourceManga);
-    return PluginComics.isPlugin(sourceManga.id)
+    return AidokuSources.isAidoku(sourceManga.id)
+        ? AidokuSources.series(sourceManga).then((x) => x.chapters)
+        : PluginComics.isPlugin(sourceManga.id)
         ? PluginComics.series(sourceManga).then((x) => x.chapters)
         : MangaSites.isSite(sourceManga.id)
         ? SiteComics.series(sourceManga).then((x) => x.chapters)
@@ -188,6 +194,19 @@ abstract final class MangaSourceMatch {
         run: () => mangaService.searchManga(q, page: 1, allowAdult: adult),
       ),
     ];
+
+    try {
+      await AidokuSources.load();
+      for (final a in AidokuSources.installed.value) {
+        if (!adult && a.contentRating >= 2) continue;
+        tasks.add((
+          key: 'aidoku/${a.id}',
+          name: a.name,
+          bonus: 0.045,
+          run: () => AidokuSources.search(a, q, page: 1),
+        ));
+      }
+    } catch (_) {}
 
     try {
       final plugins = await PluginComics.sources();

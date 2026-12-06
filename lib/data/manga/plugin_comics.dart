@@ -17,6 +17,7 @@ import '../downloads/downloads.dart' show Downloads;
 import '../sources/addons.dart';
 import '../sources/plugins/js_plugins.dart';
 import '../sources/plugins/plugin_catalogs.dart';
+import 'aidoku/aidoku_sources.dart';
 import 'manga_library.dart' show MangaArt, mangaService;
 import 'manga_source_match.dart';
 import 'sites/fixed_picture.dart';
@@ -236,15 +237,18 @@ Future<List<MangaChapter>> chaptersOf(Manga m) => MangaSourceMatch.chaptersFor(m
 Future<List<String>> pagesOf(MangaChapter c) async {
   final saved = await Downloads.instance.chapterPages(c.id);
   if (saved != null) return [for (final p in saved) Uri.file(p).toString()];
-  return PluginComics.isPlugin(c.id)
+  return AidokuSources.isAidoku(c.id)
+      ? AidokuSources.pages(c)
+      : PluginComics.isPlugin(c.id)
       ? PluginComics.pages(c)
       : MangaSites.isSite(c.id)
       ? SiteComics.pages(c)
       : mangaService.getChapterImages(c.id);
 }
 
-/// What a manga picture (a cover, a page) is asked for with: its plugin's headers, its site's.
-Map<String, String>? pictureHeaders(String url) => PluginComics.headersFor(url) ?? MangaSites.headersFor(url);
+/// What a manga picture (a cover, a page) is asked for with: its Aidoku source's, plugin's, or site's headers.
+Map<String, String>? pictureHeaders(String url) =>
+    AidokuSources.headersFor(url) ?? PluginComics.headersFor(url) ?? MangaSites.headersFor(url);
 
 /// A manga page's picture: a downloaded one from its file, else as it is, or put back in order
 /// when its site cuts pages up.
