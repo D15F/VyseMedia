@@ -69,7 +69,10 @@ abstract final class SimklWatching {
           _next[k] = n;
           changed = true;
         }
-      } else if (t.status != null && (t.status != 'watching' || t.nextEpisode == null)) {
+      } else if (t.status != null && t.status != 'watching') {
+        // moved to completed, dropped, hold or plan to watch: Up next must not keep it
+        if (_next.remove(k) != null) changed = true;
+      } else if (t.status == 'watching' && t.nextEpisode == null) {
         if (_next.remove(k) != null) changed = true;
       }
     }

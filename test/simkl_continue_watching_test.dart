@@ -70,8 +70,13 @@ const pausedFilm = {
   },
 };
 
-Map<String, dynamic> activities({String all = '2026-10-28T06:00:00Z', String playback = '2026-10-28T05:22:13Z'}) => {
+Map<String, dynamic> activities({
+  String all = '2026-10-28T06:00:00Z',
+  String playback = '2026-10-28T05:22:13Z',
+  String settings = '2026-10-01T00:00:00Z',
+}) => {
   'all': all,
+  'settings': {'all': settings},
   'tv_shows': {'all': all, 'playback': playback, 'watching': all},
   'anime': {'all': all, 'playback': playback, 'watching': all},
   'movies': {'all': all, 'playback': playback},
@@ -87,12 +92,16 @@ void main() {
     await SimklWatching.reload();
     UpNext.debugReset();
     SimklTracker.remaining = null;
+    SimklTracker.accountType = null;
+    SimklTracker.settingsStamp = null;
     SimklTracker.gate = RateGate(serial: true);
   });
 
   tearDown(() {
     SimklTracker.debugClient = null;
     SimklTracker.gate = simklGate;
+    SimklTracker.accountType = null;
+    SimklTracker.settingsStamp = null;
   });
 
   group('paused playback rows', () {
@@ -200,6 +209,49 @@ void main() {
       expect(UpNext.couldHaveNext(e), isTrue);
       expect(SimklWatching.next('tv/615', 'S8E2')?.episode, 3);
     });
+
+    test('leaving watching drops the held Up next title', () async {
+      final old = DateTime.now().subtract(const Duration(days: 120));
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 615, season: 8, episode: 2, status: 'watching', nextSeason: 8, nextEpisode: 3),
+      ]);
+      expect(SimklWatching.holds('tv/615'), isTrue);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 615, season: 8, episode: 2, status: 'completed'),
+      ]);
+      expect(SimklWatching.holds('tv/615'), isFalse);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 700, season: 1, episode: 1, status: 'watching', nextSeason: 1, nextEpisode: 2),
+      ]);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 700, status: 'hold'),
+      ]);
+      expect(SimklWatching.holds('tv/700'), isFalse);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 701, season: 1, episode: 1, status: 'watching', nextSeason: 1, nextEpisode: 2),
+      ]);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 701, status: 'dropped'),
+      ]);
+      expect(SimklWatching.holds('tv/701'), isFalse);
+    });
+  });
+
+  group('plan-aware polling', () {
+    test('PRO and VIP look every 15 minutes; free and unknown every 60, or 2 hours when the allowance is low', () {
+      SimklTracker.accountType = 'pro';
+      expect(SimklTracker.pollEvery(), const Duration(minutes: 15));
+      SimklTracker.accountType = 'vip';
+      expect(SimklTracker.pollEvery(), const Duration(minutes: 15));
+      SimklTracker.accountType = 'free';
+      SimklTracker.remaining = 400;
+      expect(SimklTracker.pollEvery(), const Duration(minutes: 60));
+      SimklTracker.accountType = null;
+      expect(SimklTracker.pollEvery(), const Duration(minutes: 60));
+      SimklTracker.accountType = 'free';
+      SimklTracker.remaining = 80;
+      expect(SimklTracker.pollEvery(), const Duration(hours: 2));
+    });
   });
 
   group('History cap', () {
@@ -239,6 +291,8 @@ void main() {
     var findFails = false;
     var allItems = <String, Object>{'movies': <Object>[], 'shows': <Object>[], 'anime': <Object>[]};
     var stamp = activities();
+    var plan = 'free';
+    var settingsCalls = 0;
 
     FakeReply? tmdb(String method, Uri u) {
       if (u.host == 'graphql.anilist.co') {
@@ -294,6 +348,8 @@ void main() {
       findFails = false;
       allItems = {'movies': <Object>[], 'shows': <Object>[], 'anime': <Object>[]};
       stamp = activities();
+      plan = 'free';
+      settingsCalls = 0;
       await TokenStore.write(
         TrackerId.simkl,
         TrackerToken(access: 'tok', refresh: 'ref', expiresAt: DateTime.now().add(const Duration(days: 6)), userId: '', userName: 'n', clientId: 'c', createdAt: DateTime.now()),
@@ -304,6 +360,10 @@ void main() {
         if (path.endsWith('/sync/activities')) return http.Response(json.encode(stamp), 200);
         if (path.endsWith('/sync/playback')) return http.Response(json.encode(playbackBody), 200);
         if (path.contains('/sync/all-items')) return http.Response(json.encode(allItems), 200);
+        if (path.endsWith('/users/settings')) {
+          settingsCalls++;
+          return http.Response(json.encode({'user': {'name': 'n'}, 'account': {'type': plan}}), 200);
+        }
         return http.Response('{}', 200);
       });
     });
@@ -366,6 +426,136 @@ void main() {
       await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
       final p = await SharedPreferences.getInstance();
       expect(p.getString('trackers.simkl.watched2.cursor'), isNull);
+    });
+
+    test('the first look caches account.type from /users/settings', () async {
+      plan = 'pro';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(SimklTracker.accountType, 'pro');
+      expect(settingsCalls, 1);
+    });
+
+    test('/users/settings is not asked again while activities.settings.all is unchanged', () async {
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(settingsCalls, 1);
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(settingsCalls, 1);
+    });
+
+    test('/users/settings is asked again when activities.settings.all moves', () async {
+      plan = 'free';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(SimklTracker.accountType, 'free');
+      plan = 'vip';
+      stamp = activities(all: '2026-10-29T06:00:00Z', settings: '2026-10-29T05:00:00Z');
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(settingsCalls, 2);
+      expect(SimklTracker.accountType, 'vip');
+    });
+
+    test('a PRO account looks again after 15 minutes; a free one waits 60', () async {
+      plan = 'pro';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      calls.clear();
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 20)).millisecondsSinceEpoch);
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl);
+      expect(calls, isNotEmpty, reason: 'PRO is due after 15 minutes');
+
+      plan = 'free';
+      SimklTracker.accountType = 'free';
+      calls.clear();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 20)).millisecondsSinceEpoch);
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl);
+      expect(calls, isEmpty, reason: 'free waits 60 minutes');
+    });
+
+    test('under 50 remaining requests the look is skipped', () async {
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      calls.clear();
+      SimklTracker.remaining = 40;
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(calls, isEmpty);
+    });
+
+    test('a pause gone from Simkl leaves Continue watching, unless this device carried on after it', () async {
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(film(496243))?.inContinue, isTrue);
+
+      stamp = activities(all: '2026-10-29T06:00:00Z', playback: '2026-10-29T05:00:00Z');
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(film(496243))?.inContinue, isFalse, reason: 'the remote pause was cleared');
+
+      playbackBody = [pausedFilm];
+      stamp = activities(all: '2026-10-30T06:00:00Z', playback: '2026-10-30T05:00:00Z');
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(film(496243))?.inContinue, isTrue);
+      WatchProgress.record(film(496243), position: const Duration(minutes: 50), duration: const Duration(minutes: 100));
+      stamp = activities(all: '2026-10-31T06:00:00Z', playback: '2026-10-31T05:00:00Z');
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(film(496243))?.inContinue, isTrue, reason: 'newer local progress stays');
+      expect(WatchProgress.find(film(496243))!.fraction, closeTo(0.50, 0.01));
+    });
+
+    test('a show moved out of watching on Simkl leaves the held Up next set', () async {
+      allItems = {
+        'movies': <Object>[],
+        'anime': <Object>[],
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-05-04T19:40:59Z',
+            'last_watched': 'S08E02',
+            'next_to_watch': 'S08E03',
+            'watched_episodes_count': 1,
+            'show': {
+              'title': 'Futurama',
+              'ids': {'tmdb': '615'},
+            },
+            'seasons': [
+              {
+                'number': 8,
+                'episodes': [
+                  {'number': 2, 'watched_at': '2026-05-04T19:40:59Z'},
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(SimklWatching.holds('tv/615'), isTrue);
+
+      stamp = activities(all: '2026-10-29T06:00:00Z');
+      allItems = {
+        'movies': <Object>[],
+        'anime': <Object>[],
+        'shows': [
+          {
+            'status': 'completed',
+            'last_watched_at': '2026-10-29T05:00:00Z',
+            'last_watched': 'S08E03',
+            'watched_episodes_count': 2,
+            'show': {
+              'title': 'Futurama',
+              'ids': {'tmdb': '615'},
+            },
+            'seasons': [
+              {
+                'number': 8,
+                'episodes': [
+                  {'number': 3, 'watched_at': '2026-10-29T05:00:00Z'},
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(SimklWatching.holds('tv/615'), isFalse);
     });
   });
 }

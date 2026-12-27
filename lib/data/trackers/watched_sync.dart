@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../catalog/tmdb.dart' show Media;
@@ -14,8 +16,9 @@ import 'wetrakr_tracker.dart';
 /// What you watch on Trakt, Simkl and WeTrakr (with another app, or marked on their sites) comes into
 /// VyseTV: films and episodes watched there are ticked here, and History and Continue watching
 /// follow. It looks at app start and when the app comes back, at most every 15 minutes for
-/// Trakt, 30 for WeTrakr and 2 hours for Simkl (whose daily allowance is small), and only asks for more
-/// when the service says something was watched since the last look.
+/// Trakt, 30 for WeTrakr, 15 minutes for Simkl PRO/VIP and 60 minutes for a free or unknown
+/// Simkl account (2 hours when that account's daily allowance is running low), and only asks
+/// for more when the service says something was watched since the last look.
 ///
 /// What comes in is never sent anywhere: not back to that service, not to the other one. It
 /// reaches your other devices through Vyse Sync like anything else in History, and they don't
@@ -24,7 +27,6 @@ import 'wetrakr_tracker.dart';
 /// ([WatchProgress.withWatched]).
 class WatchedSync {
   static const _traktEvery = Duration(minutes: 15);
-  static const _simklEvery = Duration(hours: 2);
   static const _wetrakrEvery = Duration(minutes: 30);
 
   /// Where the first look starts: the whole history (a library of years, all of it ticked).
@@ -50,10 +52,11 @@ class WatchedSync {
       for (final id in const [TrackerId.trakt, TrackerId.simkl, TrackerId.wetrakr]) {
         if ((only != null && id != only) || !on(id)) continue;
         final last = DateTime.fromMillisecondsSinceEpoch(p.getInt(_k(id, 'at')) ?? 0);
+        if (id == TrackerId.simkl) await SimklTracker.ensurePlan();
         final every = switch (id) {
           TrackerId.trakt => _traktEvery,
           TrackerId.wetrakr => _wetrakrEvery,
-          _ => _simklEvery,
+          _ => SimklTracker.pollEvery(),
         };
         if (!force && DateTime.now().difference(last) < every) continue;
         // the user's other Simkl apps share the daily allowance: keep the last of it for scrobbles
@@ -98,6 +101,7 @@ class WatchedSync {
     final cursor = p.getString(_k(id, 'cursor'));
     final savedPlayback = p.getString(_k(id, 'playback'));
     final r = await SimklTracker.watchedSince(cursor, from: firstLook.toIso8601String());
+    await SimklTracker.syncPlan(r.settings);
     var n = 0;
     var idsOk = true;
     if (r.watched.isNotEmpty || r.watching.isNotEmpty) {
@@ -115,16 +119,17 @@ class WatchedSync {
     if (playMoved) {
       final resume = await SimklTracker.playback();
       playOk = await LibraryImport.resolveIds(resume, wide: cursor == null);
-      if (resume.isNotEmpty) {
-        final media = await LibraryImport.mediaFor(resume);
-        playOk = playOk && resume.every((t) => t.key == null || media.containsKey(t.key));
-        n += await LibraryImport.applyResume(resume, media: media);
-        WatchProgress.hold({
-          ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
-          ...SimklWatching.keys,
-          for (final t in resume) ?t.key,
-        });
-      }
+      final media = resume.isEmpty ? <String, ({Media media, int? runtime})>{} : await LibraryImport.mediaFor(resume);
+      playOk = playOk && resume.every((t) => t.key == null || media.containsKey(t.key));
+      if (resume.isNotEmpty) n += await LibraryImport.applyResume(resume, media: media);
+      // a pause that left Simkl (finished or cleared on another device) leaves Continue
+      // watching here too, unless this device recorded newer progress after that pause
+      if (playOk) n += await _reconcilePlayback(p, resume);
+      WatchProgress.hold({
+        ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+        ...SimklWatching.keys,
+        for (final t in resume) ?t.key,
+      });
       if (playOk && r.playback != null) await p.setString(_k(id, 'playback'), r.playback!);
     }
     // don't step past titles whose TMDB or AniList lookup failed or hit the budget
@@ -145,8 +150,42 @@ class WatchedSync {
   /// Starts over (a service disconnected: another account may be connected next).
   static Future<void> forget(TrackerId id) async {
     final p = await SharedPreferences.getInstance();
-    for (final what in const ['at', 'since', 'movies', 'episodes', 'cursor', 'playback']) {
+    for (final what in const ['at', 'since', 'movies', 'episodes', 'cursor', 'playback', 'paused']) {
       await p.remove(_k(id, what));
+    }
+    if (id == TrackerId.simkl) await SimklTracker.forgetPlan();
+  }
+
+  /// Drops Simkl-synced pauses that `/sync/playback` no longer lists, unless this device
+  /// recorded progress after the remote pause. Then remembers the pauses that are still there.
+  static Future<int> _reconcilePlayback(SharedPreferences p, List<RemoteTitle> resume) async {
+    const id = TrackerId.simkl;
+    final before = _pausedAt(p.getString(_k(id, 'paused')));
+    final now = {for (final t in resume) if (t.key != null) t.key!: t.at};
+    var n = 0;
+    for (final MapEntry(key: k, value: paused) in before.entries) {
+      if (now.containsKey(k)) continue;
+      final e = WatchProgress.entries.value.where((x) => x.media.key == k).firstOrNull;
+      if (e == null || !e.inContinue) continue;
+      if (e.updated.isAfter(paused)) continue; // carried on here after the remote pause
+      WatchProgress.dismiss(e.media);
+      n++;
+    }
+    await p.setString(_k(id, 'paused'), json.encode({for (final MapEntry(:key, :value) in now.entries) key: value.toUtc().toIso8601String()}));
+    return n;
+  }
+
+  static Map<String, DateTime> _pausedAt(String? raw) {
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final j = json.decode(raw);
+      if (j is! Map) return {};
+      return {
+        for (final MapEntry(:key, :value) in j.entries)
+          if (DateTime.tryParse('$value') case final DateTime at) '$key': at,
+      };
+    } catch (_) {
+      return {};
     }
   }
 

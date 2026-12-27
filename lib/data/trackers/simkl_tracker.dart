@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
@@ -27,8 +28,9 @@ class SimklRefusedException extends TrackerSkipException {
 /// tokens that stay the same. Every request carries client_id, app-name and app-version in the
 /// URL, as Simkl requires. Each user has a daily allowance (500 on a free account) shared by all
 /// their Simkl apps, and an app that keeps going over it is cut off for everyone, so VyseTV only
-/// calls Simkl when you do something, plus one "anything new?" check at app start (at most
-/// every six hours) once you've imported: never on a timer.
+/// calls Simkl when you do something, plus a "anything new?" check at app start and when the
+/// app comes back: every 15 minutes on a PRO or VIP account, every 60 minutes on a free or
+/// unknown one (2 hours when the daily allowance is running low).
 class SimklTracker {
   static const _api = 'https://api.simkl.com';
   static String get _ua => 'VyseTV/${TrackerKeys.appVersion} (${Platform.operatingSystem})';
@@ -43,6 +45,73 @@ class SimklTracker {
 
   /// What's left of the user's daily allowance, from the last response (null: not known yet).
   static int? remaining;
+
+  /// Simkl plan: `free`, `pro` or `vip`. Null until `/users/settings` has been read.
+  static String? accountType;
+
+  /// `settings.all` from the last `/users/settings` read, so a later look only refetches when
+  /// `/sync/activities` says settings moved.
+  static String? settingsStamp;
+
+  static const _planKey = 'trackers.simkl.accountType';
+  static const _settingsKey = 'trackers.simkl.settingsAll';
+
+  /// How often [WatchedSync] may look at Simkl. PRO and VIP: 15 minutes. Free or unknown: 60
+  /// minutes, or 2 hours when [remaining] is under 100. The hard skip under 50 stays in
+  /// [WatchedSync.pull].
+  static Duration pollEvery({int? left}) {
+    final plan = accountType;
+    if (plan == 'pro' || plan == 'vip') return const Duration(minutes: 15);
+    final n = left ?? remaining;
+    if (n != null && n < 100) return const Duration(hours: 2);
+    return const Duration(minutes: 60);
+  }
+
+  /// Reads the cached plan from this device. The first sync fetches `/users/settings` when
+  /// nothing is cached yet ([syncPlan]).
+  static Future<void> ensurePlan() => _loadPlan();
+
+  /// Refetches `/users/settings` when [settingsAll] (`activities.settings.all`) moved, or when
+  /// the plan isn't cached yet. Unchanged settings cost nothing.
+  static Future<void> syncPlan(String? settingsAll) async {
+    await _loadPlan();
+    if (accountType == null || (settingsAll != null && settingsAll != settingsStamp)) {
+      await refreshPlan(settingsAll: settingsAll);
+    }
+  }
+
+  /// One `/users/settings` read: name is used at sign-in; [accountType] is kept for polling.
+  static Future<void> refreshPlan({TrackerToken? token, String? settingsAll}) async {
+    final r = await _send('GET', '/users/settings', token: token);
+    await _takePlan(_json(r), settingsAll: settingsAll);
+  }
+
+  static Future<void> _loadPlan() async {
+    if (accountType != null) return;
+    final p = await SharedPreferences.getInstance();
+    accountType = p.getString(_planKey);
+    settingsStamp = p.getString(_settingsKey);
+  }
+
+  static Future<void> _takePlan(Object? j, {String? settingsAll}) async {
+    if (j is! Map) return;
+    final account = j['account'];
+    final type = account is Map ? '${account['type'] ?? ''}'.toLowerCase() : '';
+    if (type == 'free' || type == 'pro' || type == 'vip') accountType = type;
+    if (settingsAll != null) settingsStamp = settingsAll;
+    final p = await SharedPreferences.getInstance();
+    if (accountType != null) await p.setString(_planKey, accountType!);
+    if (settingsStamp != null) await p.setString(_settingsKey, settingsStamp!);
+  }
+
+  /// Forgets the cached plan (Simkl disconnected, or a test starting clean).
+  static Future<void> forgetPlan() async {
+    accountType = null;
+    settingsStamp = null;
+    final p = await SharedPreferences.getInstance();
+    await p.remove(_planKey);
+    await p.remove(_settingsKey);
+  }
 
   static Uri _u(String path, [Map<String, String> query = const {}]) => Uri.parse('$_api$path').replace(
     queryParameters: {
@@ -127,6 +196,7 @@ class SimklTracker {
   static Future<String> _userName(TrackerToken t) async {
     final r = await _send('GET', '/users/settings', token: t);
     final j = _json(r);
+    await _takePlan(j);
     if (j is! Map) return '';
     final user = j['user'];
     return user is Map ? '${user['name'] ?? ''}' : '';
@@ -389,12 +459,13 @@ class SimklTracker {
   /// since [cursor] (Simkl's activity time from the last look; null: the last 30 days), with
   /// the new cursor. One call when nothing changed, two when something did. A title completed
   /// in one go there (no episode of it recorded on its own) comes with all its episodes.
-  static Future<({String? cursor, String? playback, List<RemoteTitle> watched, List<RemoteTitle> watching})> watchedSince(String? cursor, {String? from}) async {
+  static Future<({String? cursor, String? playback, String? settings, List<RemoteTitle> watched, List<RemoteTitle> watching})> watchedSince(String? cursor, {String? from}) async {
     final snap = await activities();
     final now = snap == null || snap['all'] == null ? null : '${snap['all']}';
     final playback = playbackStamp(snap);
+    final settings = settingsAll(snap);
     final watched = <RemoteTitle>[], watching = <RemoteTitle>[];
-    if (now == null || now == cursor) return (cursor: now ?? cursor, playback: playback, watched: watched, watching: watching);
+    if (now == null || now == cursor) return (cursor: now ?? cursor, playback: playback, settings: settings, watched: watched, watching: watching);
     final since = cursor ?? from ?? DateTime.now().toUtc().subtract(const Duration(days: 30)).toIso8601String();
     final j = await _allItems('/sync/all-items', {'date_from': since});
     for (final type in const ['movies', 'shows', 'anime']) {
@@ -405,7 +476,14 @@ class SimklTracker {
         watching.add(t);
       }
     }
-    return (cursor: now, playback: playback, watched: watched, watching: watching);
+    return (cursor: now, playback: playback, settings: settings, watched: watched, watching: watching);
+  }
+
+  /// `settings.all` from `/sync/activities`: moves when the user changes plan or other
+  /// account settings. Null when Simkl didn't send it.
+  static String? settingsAll(Map? a) {
+    final s = a == null ? null : a['settings'];
+    return s is Map && s['all'] != null ? '${s['all']}' : null;
   }
 
   /// `/sync/activities`: the cheap "anything new?" check. Null when Simkl didn't answer with it.

@@ -288,6 +288,9 @@ class LibraryImport {
       entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * ((t.progress ?? 0) / 100), duration: d, updated: t.at));
     }
     WatchProgress.merge(entries);
+    for (final w in entries) {
+      WatchProgress.reveal(w.media);
+    }
     return entries.length;
   }
 

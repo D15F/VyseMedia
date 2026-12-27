@@ -656,6 +656,10 @@ class WatchProgress {
   static void dismiss(Media media) =>
       _set([for (final e in entries.value) _same(e.media, media) ? e.copyWith(hidden: true) : e]);
 
+  /// Back on the Continue watching row (a pause Simkl lists again).
+  static void reveal(Media media) =>
+      _set([for (final e in entries.value) _same(e.media, media) ? e.copyWith(hidden: false) : e]);
+
   /// Out of History altogether.
   static void remove(Media media) {
     if (_seen.remove(media.key) != null) _saveSeen();
