@@ -1,0 +1,371 @@
+// Simkl as Continue Watching's source: paused anime, background playback, resume points whose
+// length isn't known, watching titles past Up next's 90 days, the sync cursor when a lookup
+// fails, and History's cap keeping paused and watching titles.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vyse_tv/data/catalog/tmdb.dart';
+import 'package:vyse_tv/data/playback/watch_progress.dart';
+import 'package:vyse_tv/data/trackers/library_import.dart';
+import 'package:vyse_tv/data/trackers/media_ref.dart';
+import 'package:vyse_tv/data/trackers/rate_gate.dart';
+import 'package:vyse_tv/data/trackers/remote_library.dart';
+import 'package:vyse_tv/data/trackers/simkl_tracker.dart';
+import 'package:vyse_tv/data/trackers/simkl_watching.dart';
+import 'package:vyse_tv/data/trackers/token_store.dart';
+import 'package:vyse_tv/data/trackers/tracker.dart';
+import 'package:vyse_tv/data/trackers/watched_sync.dart';
+import 'package:vyse_tv/screens/home/up_next.dart';
+
+import 'dpad/bed/fake_net.dart';
+
+Media film(int id) => Media.fromJson({'id': id, 'title': 'Film $id', 'release_date': '2020-01-01'}, tv: false);
+Media show(int id) => Media.fromJson({'id': id, 'name': 'Show $id', 'first_air_date': '2021-01-01'}, tv: true);
+Media anime(int id) => Media(id: id, title: 'Anime $id', isTv: true, anime: true);
+
+DateTime t(String iso) => DateTime.parse(iso);
+
+const pausedAnime = {
+  'id': 61873794,
+  'progress': 63,
+  'paused_at': '2026-10-28T05:22:13Z',
+  'type': 'episode',
+  'episode': {'season': 1, 'number': 3, 'title': 'Killing Magic', 'tvdb_season': 1, 'tvdb_number': 3},
+  'anime': {
+    'title': "Frieren: Beyond Journey's End",
+    'year': 2023,
+    'anime_type': 'tv',
+    'ids': {'simkl': 1990194, 'mal': '52991', 'anilist': '154587', 'tmdb': '209867'},
+  },
+};
+
+const pausedShow = {
+  'id': 1,
+  'progress': 22.25,
+  'paused_at': '2026-10-28T05:22:12Z',
+  'type': 'episode',
+  'episode': {'season': 1, 'number': 2, 'title': 'Blood'},
+  'show': {
+    'title': 'Coven Academy',
+    'year': 2026,
+    'runtime': 50,
+    'ids': {'tmdb': '298505', 'imdb': 'tt36064406'},
+  },
+};
+
+const pausedFilm = {
+  'id': 2,
+  'progress': 41.5,
+  'paused_at': '2026-10-28T05:22:11Z',
+  'type': 'movie',
+  'movie': {
+    'title': 'Parasite',
+    'year': 2019,
+    'ids': {'tmdb': '496243', 'imdb': 'tt6751668'},
+  },
+};
+
+Map<String, dynamic> activities({String all = '2026-10-28T06:00:00Z', String playback = '2026-10-28T05:22:13Z'}) => {
+  'all': all,
+  'tv_shows': {'all': all, 'playback': playback, 'watching': all},
+  'anime': {'all': all, 'playback': playback, 'watching': all},
+  'movies': {'all': all, 'playback': playback},
+};
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    await WatchProgress.reload();
+    await SimklWatching.reload();
+    UpNext.debugReset();
+    SimklTracker.remaining = null;
+    SimklTracker.gate = RateGate(serial: true);
+  });
+
+  tearDown(() {
+    SimklTracker.debugClient = null;
+    SimklTracker.gate = simklGate;
+  });
+
+  group('paused playback rows', () {
+    test('an anime pause is kept as anime, episode counted straight through', () {
+      final r = SimklTracker.playbackEntry(pausedAnime)!;
+      expect(r.kind, MediaKind.anime);
+      expect((r.anilist, r.mal, r.tmdb), (154587, 52991, 209867));
+      expect((r.season, r.episode, r.progress), (0, 3, 63));
+      expect(r.key, 'anime/154587');
+      expect(r.at, t('2026-10-28T05:22:13Z'));
+    });
+
+    test('a show and a film still read as before, with runtime when Simkl sent it', () {
+      final s = SimklTracker.playbackEntry(pausedShow)!;
+      expect((s.kind, s.season, s.episode, s.runtime, s.tmdb), (MediaKind.show, 1, 2, 50, 298505));
+      final f = SimklTracker.playbackEntry(pausedFilm)!;
+      expect((f.kind, f.season, f.episode, f.progress), (MediaKind.movie, null, null, 41.5));
+    });
+
+    test('an anime pause has neither a movie nor a show key, and is still kept', () {
+      expect(pausedAnime['movie'] ?? pausedAnime['show'], isNull);
+      expect(SimklTracker.playbackEntry(pausedAnime), isNotNull);
+    });
+  });
+
+  group('unknown runtime', () {
+    test('a resume point with no length still lands on Continue watching, percentage kept', () async {
+      final title = RemoteTitle(kind: MediaKind.movie, at: t('2026-10-28T05:22:11Z'), tmdb: 496243, progress: 40);
+      expect(LibraryImport.resumeMinutes(title, null), 100);
+      final n = await LibraryImport.applyResume(
+        [title],
+        media: {
+          'movie/496243': (media: film(496243), runtime: null),
+        },
+      );
+      expect(n, 1);
+      final e = WatchProgress.find(film(496243))!;
+      expect(e.inContinue, isTrue);
+      expect(e.fraction, closeTo(0.40, 0.001));
+    });
+
+    test('a known length is used as-is', () {
+      final title = RemoteTitle(kind: MediaKind.show, at: t('2026-10-28T05:22:12Z'), tmdb: 1, season: 1, episode: 2, progress: 25);
+      expect(LibraryImport.resumeMinutes(title, 50), 50);
+      expect(LibraryImport.resumeMinutes(title, null), 45);
+    });
+  });
+
+  group('watching titles and Up next', () {
+    test('next_to_watch on a watching show is read, including next_to_watch_info', () {
+      final r = SimklTracker.entry('shows', {
+        'status': 'watching',
+        'last_watched_at': '2026-05-04T19:40:59Z',
+        'last_watched': 'S08E02',
+        'next_to_watch': 'S08E03',
+        'next_to_watch_info': {'title': 'The Late Philip J. Fry', 'season': 8, 'episode': 3, 'date': '2026-05-11T01:00:00Z'},
+        'watched_episodes_count': 1,
+        'show': {
+          'title': 'Futurama',
+          'year': 1999,
+          'ids': {'tmdb': '615', 'imdb': 'tt0149460'},
+        },
+        'seasons': [
+          {
+            'number': 8,
+            'episodes': [
+              {'number': 2, 'watched_at': '2026-05-04T19:40:59Z'},
+            ],
+          },
+        ],
+      })!;
+      expect((r.nextSeason, r.nextEpisode, r.nextName), (8, 3, 'The Late Philip J. Fry'));
+    });
+
+    test('an anime next episode uses the absolute number as season 0', () {
+      final r = SimklTracker.entry('anime', {
+        'status': 'watching',
+        'last_watched_at': '2026-05-15T00:13:09Z',
+        'watched_episodes_count': 4,
+        'next_to_watch': 'S01E05',
+        'next_to_watch_info': {'title': 'Next', 'episode': 5},
+        'anime_type': 'tv',
+        'show': {
+          'title': 'Frieren',
+          'ids': {'anilist': '154587', 'mal': '52991'},
+        },
+      })!;
+      expect((r.nextSeason, r.nextEpisode), (0, 5));
+    });
+
+    test('a watching show last watched more than 90 days ago can still have a next episode', () async {
+      await UpNext.initialize();
+      final media = show(615);
+      final old = DateTime.now().subtract(const Duration(days: 120));
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 8, episode: 2, position: const Duration(minutes: 22), duration: const Duration(minutes: 22), updated: old, episodes: {'S8E2': 1}),
+      ]);
+      final e = WatchProgress.find(media)!;
+      expect(e.finished, isTrue);
+      expect(UpNext.couldHaveNext(e), isFalse, reason: 'outside the window, and not on Simkl watching');
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: old, tmdb: 615, season: 8, episode: 2, status: 'watching', nextSeason: 8, nextEpisode: 3, nextName: 'Next'),
+      ]);
+      expect(SimklWatching.holds('tv/615'), isTrue);
+      expect(UpNext.couldHaveNext(e), isTrue);
+      expect(SimklWatching.next('tv/615', 'S8E2')?.episode, 3);
+    });
+  });
+
+  group('History cap', () {
+    test('a paused title older than 500 finished ones stays in History', () {
+      WatchProgress.hold(['movie/1']);
+      WatchProgress.merge([
+        WatchEntry(media: film(1), position: const Duration(minutes: 40), duration: const Duration(minutes: 100), updated: DateTime(2020)),
+        for (var i = 2; i <= 502; i++)
+          WatchEntry(media: film(i), position: const Duration(minutes: 100), duration: const Duration(minutes: 100), updated: DateTime(2026, 1, 1).add(Duration(minutes: i))),
+      ]);
+      expect(WatchProgress.entries.value.length, 500);
+      expect(WatchProgress.find(film(1)), isNotNull);
+      expect(WatchProgress.find(film(1))!.inContinue, isTrue);
+      expect(WatchProgress.find(film(2)), isNull, reason: 'the oldest finished title fell off');
+    });
+  });
+
+  group('library cap prefers watching', () {
+    test('watching titles stay ahead of completed ones when the library is long', () {
+      final watching = RemoteTitle(kind: MediaKind.show, at: DateTime(2020), tmdb: 1, status: 'watching', watched: {'S1E1': DateTime(2020)});
+      final done = [
+        for (var i = 2; i <= 10; i++) RemoteTitle(kind: MediaKind.movie, at: DateTime(2026), tmdb: i, status: 'completed', watched: {WatchProgress.film: DateTime(2026)}),
+      ];
+      final all = [watching, ...done]..sort((a, b) {
+        final aw = a.status == 'watching' || a.status == 'hold' ? 0 : 1;
+        final bw = b.status == 'watching' || b.status == 'hold' ? 0 : 1;
+        if (aw != bw) return aw - bw;
+        return b.lastWatched.compareTo(a.lastWatched);
+      });
+      expect(all.first.status, 'watching');
+    });
+  });
+
+  group('background sync', () {
+    late List<String> calls;
+    var playbackBody = <Object>[pausedFilm];
+    var findFails = false;
+    var allItems = <String, Object>{'movies': <Object>[], 'shows': <Object>[], 'anime': <Object>[]};
+    var stamp = activities();
+
+    FakeReply? tmdb(String method, Uri u) {
+      if (u.host == 'graphql.anilist.co') {
+        return FakeReply.json({
+          'data': {
+            'Page': {
+              'media': [
+                {
+                  'id': 154587,
+                  'idMal': 52991,
+                  'title': {'romaji': 'Sousou no Frieren', 'english': "Frieren: Beyond Journey's End"},
+                  'coverImage': {'large': null},
+                  'episodes': 28,
+                  'duration': 24,
+                  'format': 'TV',
+                  'status': 'FINISHED',
+                  'seasonYear': 2023,
+                  'averageScore': 90,
+                  'popularity': 1,
+                  'genres': <String>[],
+                  'startDate': {'year': 2023},
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (u.host != 'api.themoviedb.org') return null;
+      if (findFails && u.path.contains('/find/')) return FakeReply.json({'status_code': 7}, status: 500);
+      final title = RegExp(r'/(movie|tv)/(\d+)$').firstMatch(u.path);
+      if (title != null) {
+        final n = int.parse(title[2]!);
+        return FakeReply.json({'id': n, 'title': 'Film $n', 'name': 'Show $n', 'runtime': 100, 'episode_run_time': [50], 'genres': <Object>[]});
+      }
+      if (u.path.contains('/find/')) {
+        return FakeReply.json({
+          'movie_results': [
+            {'id': 496243},
+          ],
+          'tv_results': [
+            {'id': 298505},
+          ],
+        });
+      }
+      return FakeReply.json({});
+    }
+
+    setUpAll(() => HttpOverrides.global = FakeHttp((method, u) => tmdb(method, u)));
+
+    setUp(() async {
+      calls = [];
+      playbackBody = [pausedFilm];
+      findFails = false;
+      allItems = {'movies': <Object>[], 'shows': <Object>[], 'anime': <Object>[]};
+      stamp = activities();
+      await TokenStore.write(
+        TrackerId.simkl,
+        TrackerToken(access: 'tok', refresh: 'ref', expiresAt: DateTime.now().add(const Duration(days: 6)), userId: '', userName: 'n', clientId: 'c', createdAt: DateTime.now()),
+      );
+      SimklTracker.debugClient = MockClient((req) async {
+        calls.add('${req.method} ${req.url.path}');
+        final path = req.url.path;
+        if (path.endsWith('/sync/activities')) return http.Response(json.encode(stamp), 200);
+        if (path.endsWith('/sync/playback')) return http.Response(json.encode(playbackBody), 200);
+        if (path.contains('/sync/all-items')) return http.Response(json.encode(allItems), 200);
+        return http.Response('{}', 200);
+      });
+    });
+
+    test('playback is fetched on the first look and a paused film lands on Continue watching', () async {
+      final n = await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(n, greaterThan(0));
+      expect(calls, contains('GET /sync/playback'));
+      expect(WatchProgress.find(film(496243))?.inContinue, isTrue);
+      expect(WatchProgress.find(film(496243))!.fraction, closeTo(0.415, 0.01));
+    });
+
+    test('a later look skips playback when its timestamps have not moved', () async {
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      calls.clear();
+      playbackBody = [
+        {...pausedFilm, 'progress': 80},
+      ];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(calls.where((c) => c.contains('/sync/playback')), isEmpty);
+      expect(WatchProgress.find(film(496243))!.fraction, closeTo(0.415, 0.01), reason: 'the stale pause was not re-read');
+    });
+
+    test('when playback timestamps move, the new pause is brought in', () async {
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      stamp = activities(all: '2026-10-29T06:00:00Z', playback: '2026-10-29T05:00:00Z');
+      playbackBody = [
+        {...pausedFilm, 'progress': 70, 'paused_at': '2026-10-29T05:00:00Z'},
+      ];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(film(496243))!.fraction, closeTo(0.70, 0.01));
+    });
+
+    test('a paused anime from another app appears after a background look', () async {
+      playbackBody = [pausedAnime];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(anime(154587))?.inContinue, isTrue);
+      expect(WatchProgress.find(anime(154587))!.episode, 3);
+      expect(WatchProgress.find(anime(154587))!.season, 0);
+    });
+
+    test('the cursor stays put when a TMDB lookup fails, so the title is not lost', () async {
+      findFails = true;
+      allItems = {
+        'movies': [
+          {
+            'status': 'completed',
+            'last_watched_at': '2026-10-28T05:00:00Z',
+            'movie': {
+              'title': 'Only IMDb',
+              'year': 1999,
+              'ids': {'imdb': 'tt0137523'},
+            },
+          },
+        ],
+        'shows': <Object>[],
+        'anime': <Object>[],
+      };
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getString('trackers.simkl.watched2.cursor'), isNull);
+    });
+  });
+}

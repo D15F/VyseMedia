@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../anime/anilist.dart' show AniList;
@@ -11,6 +12,7 @@ import 'anilist_tracker.dart';
 import 'media_ref.dart';
 import 'remote_library.dart';
 import 'simkl_tracker.dart';
+import 'simkl_watching.dart';
 import 'token_store.dart';
 import 'tracker.dart';
 import 'trakt_tracker.dart';
@@ -27,6 +29,7 @@ class ImportPlan {
     required this.found,
     this.watched = const [],
     this.more = const [],
+    this.watching = const [],
     this.cursor,
   });
 
@@ -47,6 +50,9 @@ class ImportPlan {
   /// Titles whose every watch the service lists (Simkl): the ones with a film or an episode
   /// watched there that isn't ticked here yet, newest first.
   final List<RemoteTitle> watched;
+
+  /// Simkl titles still on the watching list, with the next episode Simkl named.
+  final List<RemoteTitle> watching;
 
   /// The watchlist as it stands, to follow from now on.
   final Set<String> baseline;
@@ -113,7 +119,12 @@ class LibraryImport {
       whole[k] = had == null ? t : _together(had, t);
     }
     final watched = whole.values.where((t) => adds(entries[t.key], t.watched)).toList()
-      ..sort((a, b) => b.lastWatched.compareTo(a.lastWatched));
+      ..sort((a, b) {
+        final aw = a.status == 'watching' || a.status == 'hold' ? 0 : 1;
+        final bw = b.status == 'watching' || b.status == 'hold' ? 0 : 1;
+        if (aw != bw) return aw - bw;
+        return b.lastWatched.compareTo(a.lastWatched);
+      });
 
     // the newest news per title: a later pause beats an earlier watch, and the other way round
     final latest = <String, RemoteTitle>{};
@@ -126,13 +137,20 @@ class LibraryImport {
     final here = {for (final e in WatchProgress.entries.value) e.media.key: e.updated};
     bool newer(RemoteTitle t) => here[t.key] == null || t.at.isAfter(here[t.key]!);
     final fresh = latest.values.where(newer).toList()..sort((a, b) => b.at.compareTo(a.at));
+    // Simkl's paused list is Continue Watching itself: every resume point comes in. Trakt and
+    // AniList still keep the newest [resumeCap], so History stays light.
+    final paused = fresh.where((t) => t.progress != null).toList();
+    final active = watched.where((t) => t.status == 'watching' || t.status == 'hold').toList();
+    final rest = watched.where((t) => t.status != 'watching' && t.status != 'hold').toList();
+    final room = (libraryCap - active.length).clamp(0, libraryCap);
     return ImportPlan(
       id,
       list: list,
       history: fresh.where((t) => t.progress == null).take(historyCap).toList(),
-      resume: fresh.where((t) => t.progress != null).take(resumeCap).toList(),
-      watched: watched.take(libraryCap).toList(),
-      more: watched.skip(libraryCap).toList(),
+      resume: id == TrackerId.simkl ? paused : paused.take(resumeCap).toList(),
+      watched: [...active, ...rest.take(room)],
+      more: rest.skip(room).toList(),
+      watching: [for (final t in lib.watchlist) if (t.status == 'watching') t],
       baseline: {for (final t in lib.watchlist) ?t.key},
       found: {for (final t in everything) ?t.key}.length,
       cursor: lib.cursor,
@@ -180,6 +198,10 @@ class LibraryImport {
       episodes: {...a.episodes, ...b.episodes},
       watched: items,
       status: first.status,
+      nextSeason: first.nextSeason,
+      nextEpisode: first.nextEpisode,
+      nextName: first.nextName,
+      nextAt: first.nextAt,
     );
   }
 
@@ -193,7 +215,7 @@ class LibraryImport {
   /// Brings in what [p] found: with [list], into My List (and follows the watchlist from now
   /// on); with [watched], into History and Continue watching. Returns how many came in.
   static Future<int> apply(ImportPlan p, {required bool list, required bool watched}) async {
-    final media = await _media([if (list) ...p.list, if (watched) ...p.history, if (watched) ...p.resume, if (watched) ...p.watched]);
+    final media = await _media([if (list) ...p.list, if (watched) ...p.history, if (watched) ...p.resume, if (watched) ...p.watched, if (watched) ...p.watching]);
     var n = 0;
     if (list) {
       final add = [
@@ -207,7 +229,7 @@ class LibraryImport {
     if (watched) {
       // watch by watch first (Simkl): the ticks; a resume point newer than them moves on below
       n += WatchProgress.applyWatched([
-        for (final t in p.watched)
+        for (final t in [...p.watched, ...p.watching])
           if (media[t.key] case final m?) (media: m.media, items: _newest(t.watched, _itemsCap), runtime: t.runtime ?? m.runtime),
       ]);
       n += WatchProgress.keepWatched({
@@ -234,19 +256,47 @@ class LibraryImport {
           ),
         );
       }
-      for (final t in p.resume) {
-        final m = media[t.key];
-        if (m == null) continue;
-        final minutes = t.runtime ?? (t.kind == MediaKind.movie ? m.runtime : await _episodeRuntime(t));
-        // without the real length the resume point would land in the wrong place: skip it
-        if (minutes == null || minutes <= 0) continue;
-        final d = Duration(minutes: minutes);
-        entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * (t.progress! / 100), duration: d, updated: t.at));
-      }
       WatchProgress.merge(entries);
       n += entries.length;
+      n += await applyResume(p.resume, media: media);
+      if (p.id == TrackerId.simkl) {
+        await SimklWatching.remember([...p.watching, ...p.watched, ...p.more, ...p.list]);
+        WatchProgress.hold({
+          ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+          ...SimklWatching.keys,
+          for (final t in p.resume) ?t.key,
+        });
+      }
     }
     return n;
+  }
+
+  /// Resume points from a service into Continue watching. The length is Simkl's or TMDB's when
+  /// they said, else the title's own; when none of those is known the percentage is kept on a
+  /// stand-in length so the title still appears, instead of being dropped.
+  static Future<int> applyResume(List<RemoteTitle> resume, {Map<String, ({Media media, int? runtime})>? media}) async {
+    if (resume.isEmpty) return 0;
+    final found = media ?? await _media(resume);
+    final entries = <WatchEntry>[];
+    for (final t in resume) {
+      final m = found[t.key];
+      if (m == null) continue;
+      var minutes = t.runtime ?? m.runtime;
+      if ((minutes == null || minutes <= 0) && t.kind == MediaKind.show) minutes = await _episodeRuntime(t);
+      minutes = resumeMinutes(t, minutes);
+      final d = Duration(minutes: minutes);
+      entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * ((t.progress ?? 0) / 100), duration: d, updated: t.at));
+    }
+    WatchProgress.merge(entries);
+    return entries.length;
+  }
+
+  /// Minutes to place a resume point on: [known] when it is a real length, else a stand-in
+  /// that still keeps the percentage (films 100, episodes 45).
+  @visibleForTesting
+  static int resumeMinutes(RemoteTitle t, int? known) {
+    if (known != null && known > 0) return known;
+    return t.kind == MediaKind.movie || t.episode == null ? 100 : 45;
   }
 
   // ── following the watchlist ──
@@ -266,6 +316,7 @@ class LibraryImport {
     for (final what in const ['watchlist', 'followed', 'cursor']) {
       await p.remove(_k(id, what));
     }
+    if (id == TrackerId.simkl) await SimklWatching.forget();
   }
 
   /// At app start, at most every six hours a service: titles added to a watchlist you imported
@@ -297,7 +348,9 @@ class LibraryImport {
     if (id == TrackerId.simkl) {
       if (cursor == null) return;
       final c = await SimklTracker.changes(cursor);
-      await _resolveIds([...c.planned, ...c.moved]);
+      // a lookup that failed or ran out of budget: keep the old cursor so those titles come
+      // back next time, instead of being skipped for good
+      if (!await _resolveIds([...c.planned, ...c.moved])) return;
       next = c.cursor;
       added = [
         for (final t in c.planned)
@@ -364,9 +417,13 @@ class LibraryImport {
         if (t.kind == MediaKind.anime && t.anilist == null) ?t.mal,
     ];
     if (mal.isNotEmpty) {
-      final map = await AniList.idsForMal(mal);
-      for (final t in titles) {
-        if (t.anilist == null && t.mal != null) t.anilist = map[t.mal];
+      try {
+        final map = await AniList.idsForMal(mal);
+        for (final t in titles) {
+          if (t.anilist == null && t.mal != null) t.anilist = map[t.mal];
+        }
+      } catch (_) {
+        complete = false;
       }
     }
     final known = await _knownIds();

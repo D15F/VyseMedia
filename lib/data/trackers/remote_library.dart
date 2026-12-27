@@ -19,6 +19,10 @@ class RemoteTitle {
     this.episodes = const {},
     this.watched = const {},
     this.status,
+    this.nextSeason,
+    this.nextEpisode,
+    this.nextName,
+    this.nextAt,
   });
 
   final MediaKind kind;
@@ -53,6 +57,15 @@ class RemoteTitle {
 
   /// Simkl: the list it's on there (watching, plantowatch, hold, completed, dropped).
   final String? status;
+
+  /// Simkl: the next episode to watch (`next_to_watch` / `next_to_watch_info`), when there is
+  /// one. Anime count straight through (season 0).
+  final int? nextSeason;
+  final int? nextEpisode;
+  final String? nextName;
+
+  /// When [nextEpisode] comes out, if Simkl said.
+  final DateTime? nextAt;
 
   /// When something of it was last watched there ([at] when nothing is listed in [watched]).
   DateTime get lastWatched => watched.isEmpty ? at : watched.values.reduce((a, b) => a.isAfter(b) ? a : b);

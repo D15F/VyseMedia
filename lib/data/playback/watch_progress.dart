@@ -157,7 +157,13 @@ class WatchEntry {
 class WatchProgress {
   static final entries = ValueNotifier<List<WatchEntry>>(const []);
   static const _key = 'watch.progress';
+  static const _holdKey = 'watch.hold';
   static const _max = 500;
+
+  /// Title keys History keeps even when they are older than the rest: paused Continue watching
+  /// and Simkl titles still on the watching list. The 500-title cap then drops older completed
+  /// history first.
+  static Set<String> _hold = {};
 
   /// At or past this, a title counts as finished: it leaves Continue watching, stays in History.
   static const finishedAt = .95;
@@ -172,6 +178,10 @@ class WatchProgress {
       }
     } catch (_) {}
     try {
+      final raw = p.getString(_holdKey);
+      if (raw != null) _hold = {for (final k in (json.decode(raw) as List)) '$k'};
+    } catch (_) {}
+    try {
       final raw = p.getString(_key);
       if (raw == null) return;
       entries.value = [for (final e in (json.decode(raw) as List).cast<Map<String, dynamic>>()) ?_tryParse(e)];
@@ -182,7 +192,14 @@ class WatchProgress {
   static Future<void> reload() async {
     entries.value = const [];
     _seen = {};
+    _hold = {};
     await initialize();
+  }
+
+  /// Titles History should keep when it is full: paused Continue watching and Simkl watching.
+  static void hold(Iterable<String> keys) {
+    _hold = {...keys};
+    _prefs?.setString(_holdKey, json.encode(_hold.toList()));
   }
 
   // ── watched, beyond History ──
@@ -219,13 +236,20 @@ class WatchProgress {
   ];
 
   /// [list] down to [_max] titles; what those that fall off had watched stays ticked.
+  /// Unfinished titles and ones on [_hold] stay ahead of older completed history.
   static List<WatchEntry> _cap(List<WatchEntry> list) {
     if (list.length <= _max) return list;
-    for (final e in list.skip(_max)) {
-      _keepSeen(e.media.key, _seenIn(e));
+    bool keep(WatchEntry e) => e.inContinue || _hold.contains(e.media.key);
+    final held = [for (final e in list) if (keep(e)) e];
+    final rest = [for (final e in list) if (!keep(e)) e];
+    final kept = held.length >= _max ? held.take(_max).toList() : [...held, ...rest.take(_max - held.length)];
+    final keptKeys = {for (final e in kept) e.media.key};
+    for (final e in list) {
+      if (!keptKeys.contains(e.media.key)) _keepSeen(e.media.key, _seenIn(e));
     }
     _saveSeen();
-    return list.take(_max).toList();
+    kept.sort((a, b) => b.updated.compareTo(a.updated));
+    return kept;
   }
 
   /// Watches from a service for titles History doesn't need to hold (no details fetched): by

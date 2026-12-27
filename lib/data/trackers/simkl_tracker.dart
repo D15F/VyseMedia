@@ -33,6 +33,14 @@ class SimklTracker {
   static const _api = 'https://api.simkl.com';
   static String get _ua => 'VyseTV/${TrackerKeys.appVersion} (${Platform.operatingSystem})';
 
+  /// Stand-ins for a test: the connection and the pace.
+  @visibleForTesting
+  static http.Client? debugClient;
+  @visibleForTesting
+  static RateGate gate = simklGate;
+
+  static http.Client get _client => debugClient ?? netClient;
+
   /// What's left of the user's daily allowance, from the last response (null: not known yet).
   static int? remaining;
 
@@ -302,28 +310,61 @@ class SimklTracker {
         if (listed.contains(t.status)) watchlist.add(entry(type, i, listed: true) ?? t);
       }
     }
-    final p = _json(await _send('GET', '/sync/playback'));
-    for (final i in (p is List ? p : const []).whereType<Map>()) {
-      final at = asTime(i['paused_at']);
-      final progress = (i['progress'] as num?)?.toDouble();
-      final m = i['movie'] ?? i['show'];
-      if (at == null || progress == null || m is! Map) continue;
-      final ids = m['ids'] is Map ? m['ids'] as Map : const {};
-      final e = i['episode'] is Map ? i['episode'] as Map : null;
-      if (i['type'] == 'episode' && e == null) continue;
-      resume.add(RemoteTitle(
-        kind: i['type'] == 'movie' ? MediaKind.movie : MediaKind.show,
-        at: at,
-        tmdb: asInt(ids['tmdb']),
-        imdb: ids['imdb']?.toString(),
-        tvdb: asInt(ids['tvdb']),
-        title: '${m['title'] ?? ''}',
-        season: asInt(e?['season']),
-        episode: asInt(e?['number']),
-        progress: progress,
-      ));
-    }
+    resume.addAll(await playback());
     return RemoteLibrary(watchlist: watchlist, history: history, resume: resume, cursor: cursor);
+  }
+
+  /// Paused films, episodes and anime from `/sync/playback`: Simkl's Continue Watching half
+  /// that isn't a finished episode waiting for the next. One call.
+  static Future<List<RemoteTitle>> playback() async {
+    final p = _json(await _send('GET', '/sync/playback'));
+    return [
+      for (final i in (p is List ? p : const []).whereType<Map>()) ?playbackEntry(i),
+    ];
+  }
+
+  /// One `/sync/playback` row. Anime arrive under the `anime` key (episodes counted straight
+  /// through, as season 0); films and shows under `movie` / `show`. Null without a pause time,
+  /// a progress, or a title Simkl named.
+  @visibleForTesting
+  static RemoteTitle? playbackEntry(Map i) {
+    final at = asTime(i['paused_at']);
+    final progress = (i['progress'] as num?)?.toDouble();
+    if (at == null || progress == null) return null;
+    final movie = i['movie'] is Map ? i['movie'] as Map : null;
+    final show = i['show'] is Map ? i['show'] as Map : null;
+    final anime = i['anime'] is Map ? i['anime'] as Map : null;
+    final m = movie ?? show ?? anime;
+    if (m == null) return null;
+    final ids = m['ids'] is Map ? m['ids'] as Map : const {};
+    final e = i['episode'] is Map ? i['episode'] as Map : null;
+    final type = '${i['type'] ?? ''}';
+    if (type == 'episode' && e == null) return null;
+    final isAnime = anime != null;
+    final film = type == 'movie' || movie != null && e == null || (isAnime && '${anime['anime_type'] ?? m['anime_type'] ?? ''}' == 'movie');
+    final kind = isAnime ? MediaKind.anime : (film ? MediaKind.movie : MediaKind.show);
+    final season = film
+        ? null
+        : isAnime
+        ? 0
+        : asInt(e?['season']);
+    final episode = film ? null : asInt(e?['number']);
+    if (!film && (episode == null || episode < 1 || (!isAnime && season == null))) return null;
+    return RemoteTitle(
+      kind: kind,
+      at: at,
+      tmdb: asInt(ids['tmdb']),
+      imdb: ids['imdb']?.toString(),
+      tvdb: asInt(ids['tvdb']),
+      anilist: asInt(ids['anilist']),
+      mal: asInt(ids['mal']),
+      title: '${m['title'] ?? ''}',
+      year: asInt(m['year']),
+      season: season,
+      episode: episode,
+      progress: progress,
+      runtime: asInt(e?['runtime']) ?? asInt(m['runtime']),
+    );
   }
 
   /// What moved onto plan to watch since [since]: one call when nothing changed, two when
@@ -348,19 +389,42 @@ class SimklTracker {
   /// since [cursor] (Simkl's activity time from the last look; null: the last 30 days), with
   /// the new cursor. One call when nothing changed, two when something did. A title completed
   /// in one go there (no episode of it recorded on its own) comes with all its episodes.
-  static Future<({String? cursor, List<RemoteTitle> watched})> watchedSince(String? cursor, {String? from}) async {
-    final now = await _activity();
-    final watched = <RemoteTitle>[];
-    if (now == null || now == cursor) return (cursor: now ?? cursor, watched: watched);
+  static Future<({String? cursor, String? playback, List<RemoteTitle> watched, List<RemoteTitle> watching})> watchedSince(String? cursor, {String? from}) async {
+    final snap = await activities();
+    final now = snap == null || snap['all'] == null ? null : '${snap['all']}';
+    final playback = playbackStamp(snap);
+    final watched = <RemoteTitle>[], watching = <RemoteTitle>[];
+    if (now == null || now == cursor) return (cursor: now ?? cursor, playback: playback, watched: watched, watching: watching);
     final since = cursor ?? from ?? DateTime.now().toUtc().subtract(const Duration(days: 30)).toIso8601String();
     final j = await _allItems('/sync/all-items', {'date_from': since});
     for (final type in const ['movies', 'shows', 'anime']) {
       for (final i in _items(j, type)) {
         final t = entry(type, i);
-        if (t != null) watched.addAll(perItem(t));
+        if (t == null) continue;
+        watched.addAll(perItem(t));
+        watching.add(t);
       }
     }
-    return (cursor: now, watched: watched);
+    return (cursor: now, playback: playback, watched: watched, watching: watching);
+  }
+
+  /// `/sync/activities`: the cheap "anything new?" check. Null when Simkl didn't answer with it.
+  static Future<Map?> activities() async {
+    final j = _json(await _send('GET', '/sync/activities'));
+    return j is Map ? j : null;
+  }
+
+  /// The three playback timestamps, joined, so a later look can tell whether `/sync/playback`
+  /// needs fetching. Falls back to `all` when a block is missing.
+  static String? playbackStamp(Map? a) {
+    if (a == null) return null;
+    final parts = <String>[];
+    for (final d in const ['tv_shows', 'anime', 'movies']) {
+      final b = a[d];
+      if (b is Map && b['playback'] != null) parts.add('${b['playback']}');
+    }
+    if (parts.isNotEmpty) return parts.join('|');
+    return a['all'] == null ? null : '${a['all']}';
   }
 
   /// [t] as one title per film or episode watched, each dated when it was.
@@ -382,6 +446,10 @@ class SimklTracker {
         season: se?.$1,
         episode: se?.$2,
         status: t.status,
+        nextSeason: t.nextSeason,
+        nextEpisode: t.nextEpisode,
+        nextName: t.nextName,
+        nextAt: t.nextAt,
       ));
     }
     return out;
@@ -397,7 +465,7 @@ class SimklTracker {
       final all = tries[n];
       try {
         return await _read(
-          await _send('GET', path, query: {...query, 'extended': 'full', 'episode_watched_at': 'yes', 'include_all_episodes': ?all}),
+          await _send('GET', path, query: {...query, 'extended': 'full', 'episode_watched_at': 'yes', 'next_watch_info': 'yes', 'include_all_episodes': ?all}),
         );
       } on SimklRefusedException catch (e) {
         if (e.error != 'max_items' || n == tries.length - 1) rethrow;
@@ -487,6 +555,7 @@ class SimklTracker {
       if (later || further) (last, lastTime) = (se, at);
     }
     last ??= film ? null : parseEpisode(i['last_watched']);
+    final next = _next(i, anime: anime, film: film);
     final at = listed
         ? addedAt ?? fallback
         : watched.isEmpty
@@ -507,8 +576,36 @@ class SimklTracker {
       episode: last?.$2,
       episodes: {for (final k in watched.keys) if (k != WatchProgress.film) k},
       watched: watched,
+      runtime: asInt(m['runtime']),
       status: status,
+      nextSeason: next?.$1,
+      nextEpisode: next?.$2,
+      nextName: next?.$3,
+      nextAt: next?.$4,
     );
+  }
+
+  /// Simkl's next episode for a watching title: `next_to_watch_info` when asked for, else
+  /// `next_to_watch`. Anime use the absolute episode (season 0); a season other than 0 or 1
+  /// without that absolute number is left for AniList, so a long-running show isn't mapped
+  /// onto the wrong episode.
+  static (int, int, String?, DateTime?)? _next(Map i, {required bool anime, required bool film}) {
+    if (film || i['status'] != 'watching') return null;
+    final info = i['next_to_watch_info'] is Map ? i['next_to_watch_info'] as Map : null;
+    final name = info == null || info['title'] == null ? null : '${info['title']}';
+    final date = asTime(info?['date']);
+    if (anime) {
+      final n = asInt(info?['episode']);
+      if (n != null && n > 0) return (0, n, name, date);
+      final se = parseEpisode(i['next_to_watch']);
+      if (se != null && (se.$1 == 0 || se.$1 == 1) && se.$2 > 0) return (0, se.$2, name, date);
+      return null;
+    }
+    final se = parseEpisode(i['next_to_watch']);
+    final s = asInt(info?['season']) ?? se?.$1;
+    final n = asInt(info?['episode']) ?? se?.$2;
+    if (s == null || n == null || n < 1) return null;
+    return (s, n, name, date);
   }
 
   // ── requests ──
@@ -540,8 +637,8 @@ class SimklTracker {
   /// The OAuth endpoints (form-encoded).
   static Future<http.Response> _form(String path, Map<String, String> form) async {
     _notBlocked();
-    return simklGate.run(
-      () => netClient
+    return gate.run(
+      () => _client
           .post(_u(path), headers: {'User-Agent': _ua, 'Accept': 'application/json'}, body: form)
           .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Simkl timed out')),
     );
@@ -551,7 +648,7 @@ class SimklTracker {
   static String _waitWhy = 'Simkl asked VyseTV to wait';
 
   static void _block(Duration d, String why) {
-    simklGate.blockFor(d);
+    gate.blockFor(d);
     _waitWhy = why;
   }
 
@@ -559,7 +656,7 @@ class SimklTracker {
   /// calls fail at once, to be retried when it said, instead of queuing behind the wait: that
   /// held up every other service's updates as well.
   static void _notBlocked() {
-    if (simklGate.blocked) throw TrackerRetryException(_waitWhy, after: simklGate.blockedFor);
+    if (gate.blocked) throw TrackerRetryException(_waitWhy, after: gate.blockedFor);
   }
 
   static Future<TrackerToken>? _refreshing;
@@ -615,7 +712,7 @@ class SimklTracker {
   static Future<http.Response> _send(String method, String path, {Object? body, Map<String, String> query = const {}, TrackerToken? token, bool refreshed = false}) async {
     _notBlocked();
     final t = token ?? await _current();
-    final r = await simklGate.run(() {
+    final r = await gate.run(() {
       final req = http.Request(method, _u(path, query))
         ..headers.addAll({
           'User-Agent': _ua,
@@ -624,7 +721,7 @@ class SimklTracker {
           if (body != null) 'Content-Type': 'application/json',
         });
       if (body != null) req.body = json.encode(body);
-      return netClient
+      return _client
           .send(req)
           .then(http.Response.fromStream)
           .timeout(const Duration(seconds: 20), onTimeout: () => throw const TrackerRetryException('Simkl timed out'));

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/anime/anilist.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/playback/watch_progress.dart';
+import '../../data/trackers/simkl_watching.dart';
 import '../player/player_episodes.dart';
 import '../player/player_page.dart' show PlayerEpisode;
 
@@ -40,6 +41,7 @@ abstract final class UpNext {
   /// Reads the answers kept on the device. At start, with the rest of what's watched, so the
   /// row has its cards from its first frame.
   static Future<void> initialize() => _loading ??= () async {
+    await SimklWatching.initialize();
     final p = _prefs = await SharedPreferences.getInstance();
     try {
       final raw = p.getString(_key);
@@ -56,13 +58,18 @@ abstract final class UpNext {
   static Future<void> reload() async {
     _answers.clear();
     _loading = null;
+    await SimklWatching.reload();
     await initialize();
     answered.value++;
   }
 
   /// Whether [e] is a show that could have an episode after the one it's on.
-  static bool couldHaveNext(WatchEntry e, [DateTime? now]) =>
-      e.season != null && e.episode != null && e.media.isTv && e.finished && !e.hidden && (now ?? DateTime.now()).difference(e.updated) < window;
+  static bool couldHaveNext(WatchEntry e, [DateTime? now]) {
+    if (e.season == null || e.episode == null || !e.media.isTv || !e.finished || e.hidden) return false;
+    // a show Simkl still lists as watching stays on the row past [window]
+    if (SimklWatching.holds(e.media.key)) return true;
+    return (now ?? DateTime.now()).difference(e.updated) < window;
+  }
 
   /// The episode to offer for [e]: the one after the episode it's on, when that one is out.
   /// Null for a film, a show still part-way through an episode, or one with nothing after it
@@ -164,6 +171,15 @@ abstract final class UpNext {
   /// title's from its addons).
   static Future<_Answer> _ask(WatchEntry e, DateTime now) async {
     final key = e.media.key;
+    // Simkl already named the next episode: use that, and don't ask TMDB or AniList
+    if (SimklWatching.next(key, _item(e)) case final n?) {
+      return _Answer(
+        after: _item(e),
+        asked: now,
+        next: PlayerEpisode(season: n.season, number: n.episode, name: n.name),
+        out: n.out != null && n.out!.isAfter(now) ? n.out : null,
+      );
+    }
     final kept = _stores[key];
     Anime? anime;
     final EpisodeStore store;

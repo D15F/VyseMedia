@@ -6,6 +6,7 @@ import 'library_import.dart';
 import 'media_ref.dart';
 import 'remote_library.dart';
 import 'simkl_tracker.dart';
+import 'simkl_watching.dart';
 import 'tracker.dart';
 import 'trakt_tracker.dart';
 import 'wetrakr_tracker.dart';
@@ -95,9 +96,39 @@ class WatchedSync {
   static Future<int> _simkl(SharedPreferences p) async {
     const id = TrackerId.simkl;
     final cursor = p.getString(_k(id, 'cursor'));
+    final savedPlayback = p.getString(_k(id, 'playback'));
     final r = await SimklTracker.watchedSince(cursor, from: firstLook.toIso8601String());
-    final n = await apply(r.watched, first: cursor == null);
-    if (r.cursor != null) await p.setString(_k(id, 'cursor'), r.cursor!);
+    var n = 0;
+    var idsOk = true;
+    if (r.watched.isNotEmpty || r.watching.isNotEmpty) {
+      idsOk = await LibraryImport.resolveIds([...r.watched, ...r.watching], wide: cursor == null);
+      n += await apply(r.watched, first: cursor == null, resolved: true);
+      await SimklWatching.remember(r.watching);
+      WatchProgress.hold({
+        ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+        ...SimklWatching.keys,
+      });
+    }
+    // playback only when Simkl says a pause moved, or this copy has never read it (an upgrade)
+    final playMoved = savedPlayback == null || (r.playback != null && r.playback != savedPlayback);
+    var playOk = true;
+    if (playMoved) {
+      final resume = await SimklTracker.playback();
+      playOk = await LibraryImport.resolveIds(resume, wide: cursor == null);
+      if (resume.isNotEmpty) {
+        final media = await LibraryImport.mediaFor(resume);
+        playOk = playOk && resume.every((t) => t.key == null || media.containsKey(t.key));
+        n += await LibraryImport.applyResume(resume, media: media);
+        WatchProgress.hold({
+          ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+          ...SimklWatching.keys,
+          for (final t in resume) ?t.key,
+        });
+      }
+      if (playOk && r.playback != null) await p.setString(_k(id, 'playback'), r.playback!);
+    }
+    // don't step past titles whose TMDB or AniList lookup failed or hit the budget
+    if (idsOk && playOk && r.cursor != null) await p.setString(_k(id, 'cursor'), r.cursor!);
     return n;
   }
 
@@ -114,7 +145,7 @@ class WatchedSync {
   /// Starts over (a service disconnected: another account may be connected next).
   static Future<void> forget(TrackerId id) async {
     final p = await SharedPreferences.getInstance();
-    for (final what in const ['at', 'since', 'movies', 'episodes', 'cursor']) {
+    for (final what in const ['at', 'since', 'movies', 'episodes', 'cursor', 'playback']) {
       await p.remove(_k(id, what));
     }
   }
@@ -122,9 +153,9 @@ class WatchedSync {
   /// Puts [watched] (one per film or episode watched there) into History, and ticks what
   /// doesn't get an entry there. [first]: a service's first look, which may need many more
   /// IMDb-only titles looked up. Returns how many titles changed.
-  static Future<int> apply(List<RemoteTitle> watched, {bool first = false}) async {
+  static Future<int> apply(List<RemoteTitle> watched, {bool first = false, bool resolved = false}) async {
     if (watched.isEmpty) return 0;
-    await LibraryImport.resolveIds(watched, wide: first);
+    if (!resolved) await LibraryImport.resolveIds(watched, wide: first);
     final byTitle = <String, Map<String, DateTime>>{};
     final firstOf = <String, RemoteTitle>{};
     for (final t in watched) {
@@ -139,8 +170,20 @@ class WatchedSync {
     }
     DateTime latest(String k) => byTitle[k]!.values.reduce((a, b) => a.isAfter(b) ? a : b);
     final here = <String, Media>{for (final e in WatchProgress.entries.value) e.media.key: e.media};
-    final fresh = byTitle.keys.where((k) => !here.containsKey(k)).toList()..sort((a, b) => latest(b).compareTo(latest(a)));
-    final found = await LibraryImport.mediaFor([for (final k in fresh.take(newTitles)) firstOf[k]!]);
+    final watching = {for (final t in watched) if (t.status == 'watching') ?t.key};
+    final fresh = byTitle.keys.where((k) => !here.containsKey(k)).toList()
+      ..sort((a, b) {
+        final aw = watching.contains(a) ? 0 : 1, bw = watching.contains(b) ? 0 : 1;
+        if (aw != bw) return aw - bw;
+        return latest(b).compareTo(latest(a));
+      });
+    // watching titles always get a History entry (Up next needs one); the rest, the newest
+    // [newTitles]
+    final take = [
+      ...fresh.where(watching.contains),
+      ...fresh.where((k) => !watching.contains(k)).take(newTitles),
+    ];
+    final found = await LibraryImport.mediaFor([for (final k in take) firstOf[k]!]);
     final n = WatchProgress.applyWatched([
       for (final MapEntry(key: k, value: items) in byTitle.entries)
         if (here[k] ?? found[k]?.media case final m?) (media: m, items: items, runtime: found[k]?.runtime),
