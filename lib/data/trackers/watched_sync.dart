@@ -213,7 +213,9 @@ class WatchedSync {
       if (now.containsKey(k)) continue;
       final e = WatchProgress.entries.value.where((x) => x.media.key == k).firstOrNull;
       if (e == null || !e.inContinue) continue;
-      if (e.updated.isAfter(paused)) continue; // carried on here after the remote pause
+      final played = e.playedAt;
+      if (played != null && played.isAfter(paused)) continue; // carried on here after the remote pause
+      if (played == null && e.updated.isAfter(paused) && !e.seen(WatchProgress.itemKey(season: e.season, episode: e.episode))) continue;
       final item = WatchProgress.itemKey(season: e.season, episode: e.episode);
       if (e.seen(item) || WatchProgress.isSeen(e.media, season: e.season, episode: e.episode)) {
         // watched there, and no playback left: the partial watch here is stale
@@ -228,7 +230,8 @@ class WatchedSync {
       if (now.containsKey(e.media.key)) continue;
       final item = WatchProgress.itemKey(season: e.season, episode: e.episode);
       final mark = e.marks[item] ?? 0;
-      if (mark <= 0 || mark < e.updated.millisecondsSinceEpoch) continue;
+      final played = e.playedAt ?? e.updated;
+      if (mark <= 0 || (e.playedAt != null && mark < played.millisecondsSinceEpoch)) continue;
       if (!e.seen(item) && !WatchProgress.isSeen(e.media, season: e.season, episode: e.episode)) continue;
       _finishPartial(e);
       n++;

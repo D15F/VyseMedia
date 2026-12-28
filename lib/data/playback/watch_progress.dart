@@ -27,6 +27,7 @@ class WatchEntry {
     this.subDelay = 0,
     this.marks = const {},
     this.server,
+    this.playedAt,
   });
 
   final Media media;
@@ -62,6 +63,14 @@ class WatchEntry {
   /// when you carry on, and for the next episode.
   final String? server;
 
+  /// When playback last actually moved. [updated] also moves when the player saves the same
+  /// pause again, so a remote watch is compared with this, not with [updated]. Null on entries
+  /// saved before this was kept.
+  final DateTime? playedAt;
+
+  /// The last real playback, or [updated] when that wasn't recorded.
+  DateTime get played => playedAt ?? updated;
+
   double get fraction => duration.inMilliseconds <= 0 ? 0 : (position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0);
   Duration get left => duration - position;
   bool get finished => fraction >= WatchProgress.finishedAt;
@@ -86,6 +95,7 @@ class WatchEntry {
     DateTime? updated,
     Map<String, double>? episodes,
     Map<String, int>? marks,
+    DateTime? playedAt,
   }) => WatchEntry(
     media: media ?? this.media,
     position: position ?? this.position,
@@ -100,6 +110,7 @@ class WatchEntry {
     subDelay: subDelay,
     marks: marks ?? this.marks,
     server: server,
+    playedAt: playedAt ?? this.playedAt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -128,6 +139,7 @@ class WatchEntry {
     if (subDelay != 0) 'sd': subDelay,
     if (marks.isNotEmpty) 'w': marks,
     'srv': ?server,
+    if (playedAt != null) 'pa': playedAt!.millisecondsSinceEpoch,
   };
 
   static WatchEntry fromJson(Map<String, dynamic> j) {
@@ -148,6 +160,7 @@ class WatchEntry {
       subDelay: (j['sd'] as num?)?.toDouble() ?? 0,
       marks: {for (final e in ((j['w'] as Map?) ?? const {}).entries) '${e.key}': (e.value as num).toInt()},
       server: j['srv'] as String?,
+      playedAt: j['pa'] is num ? DateTime.fromMillisecondsSinceEpoch((j['pa'] as num).toInt()) : null,
     );
   }
 }
@@ -377,6 +390,13 @@ class WatchProgress {
     if (k != film && f > (episodes[k] ?? 0)) episodes[k] = f;
     // watched to the end after it was marked unwatched: watched again, as of now
     if (f >= finishedAt && (marks[k] ?? 0) < 0) marks[k] = DateTime.now().millisecondsSinceEpoch;
+    final now = DateTime.now();
+    // saving the same pause again is not new playback: a watch on Simkl after the real pause
+    // still has to clear it
+    final samePlace = old != null &&
+        old.season == season &&
+        old.episode == episode &&
+        (position - old.position).abs() < const Duration(seconds: 2);
     _set(_cap([
       WatchEntry(
         media: cleanMedia,
@@ -385,12 +405,13 @@ class WatchProgress {
         episodeName: episodeName,
         position: position,
         duration: duration,
-        updated: DateTime.now(),
+        updated: now,
         episodes: episodes,
         subtitle: subtitle,
         subDelay: subDelay,
         marks: marks,
         server: server ?? old?.server,
+        playedAt: samePlace ? old.played : now,
       ),
       ...entries.value.where((e) => !_same(e.media, cleanMedia)),
     ]));
@@ -557,10 +578,13 @@ class WatchProgress {
       final already = k == film ? (old?.finished ?? false) : (episodes[k] ?? 0) >= finishedAt;
       // a partial watch here ends when the same film or episode was watched there at or after
       // this device's last update; a rewatch started after that watch stays on the go
-      if (old != null && old.inContinue && k == current && !old.updated.isAfter(at)) finishAt = at;
+      // no playedAt: an older save. A later `updated` may only be the player writing the same
+      // pause again, so that episode being watched remotely still clears the partial.
+      final rewatch = old?.playedAt != null && old!.playedAt!.isAfter(at);
+      if (old != null && old.inContinue && k == current && !rewatch) finishAt = at;
       if (k == film) {
         if (old != null && old.finished && finishAt == null) continue;
-        if (old != null && old.inContinue && old.updated.isAfter(at)) continue;
+        if (old != null && old.inContinue && rewatch) continue;
       } else if (already && finishAt == null) {
         continue;
       } else if (!already) {
@@ -575,7 +599,7 @@ class WatchProgress {
     final updated = newer ? (finishAt ?? last.value) : old.updated;
     if (last.key == film || (finishAt != null && current == film)) {
       final d = old != null && old.duration > Duration.zero ? old.duration : Duration(minutes: runtime ?? 100);
-      if (old == null) return WatchEntry(media: media, position: d, duration: d, updated: updated, marks: marks);
+      if (old == null) return WatchEntry(media: media, position: d, duration: d, updated: updated, marks: marks, playedAt: updated);
       return old.copyWith(position: d, duration: d, updated: updated, marks: marks);
     }
     if (old == null || finishAt != null || (newer && (last.key == current || !old.inContinue))) {
@@ -597,6 +621,7 @@ class WatchProgress {
         subDelay: on?.subDelay ?? 0,
         marks: marks,
         server: old?.server,
+        playedAt: old?.playedAt,
       );
     }
     return old.copyWith(updated: updated, episodes: episodes, marks: marks);
@@ -646,6 +671,7 @@ class WatchProgress {
       subDelay: base.subDelay,
       marks: marks,
       server: base.server,
+      playedAt: base.playedAt,
     );
   }
 
@@ -715,6 +741,7 @@ class WatchProgress {
         subDelay: w.subtitle != null ? w.subDelay : (old != null && old.season == w.season && old.episode == w.episode ? old.subDelay : 0),
         marks: marks,
         server: w.server ?? old?.server,
+        playedAt: w.playedAt ?? old?.playedAt,
       );
     }
     final list = byKey.values.toList()..sort((a, b) => b.updated.compareTo(a.updated));
@@ -756,7 +783,9 @@ class WatchProgress {
           }
         }
         if (watchedLater || finishedHere || filmDone || laterDone) continue;
-        if (old.inContinue && old.updated.isAfter(w.updated)) continue;
+        final played = old.playedAt;
+        if (old.inContinue && played != null && played.isAfter(w.updated)) continue;
+        if (old.inContinue && played == null && old.updated.isAfter(w.updated) && !old.seen(item)) continue;
       }
       final episodes = {...?old?.episodes};
       final marks = {...?old?.marks};
@@ -773,6 +802,7 @@ class WatchProgress {
         subDelay: w.subtitle != null ? w.subDelay : (old != null && old.season == w.season && old.episode == w.episode ? old.subDelay : 0),
         marks: marks,
         server: w.server ?? old?.server,
+        playedAt: w.updated,
       );
       n++;
     }

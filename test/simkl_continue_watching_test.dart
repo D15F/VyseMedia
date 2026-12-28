@@ -696,6 +696,187 @@ void main() {
       expect(SimklWatching.hiddenFromContinue('tv/801'), isTrue);
     });
 
+    test('an episode marked watched elsewhere clears the local partial and offers the next episode', () async {
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final media = show(920);
+      final paused = DateTime.utc(2026, 12, 28, 18);
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 1,
+          position: const Duration(minutes: 12),
+          duration: const Duration(minutes: 45),
+          updated: paused,
+          episodes: {'S1E1': 0.3},
+        ),
+      ]);
+      expect(WatchProgress.find(media)!.inContinue, isTrue);
+
+      // marking watched bumps watching/all, not playback
+      stamp = activities(all: '2026-12-28T19:05:00Z', playback: '2026-10-28T05:22:13Z');
+      allItems = {
+        'movies': <Object>[],
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-12-28T19:05:00Z',
+            'last_watched': 'S01E01',
+            'next_to_watch': 'S01E02',
+            'next_to_watch_info': {'title': 'Episode 2', 'season': 1, 'episode': 2},
+            'watched_episodes_count': 1,
+            'show': {
+              'title': 'Show 920',
+              'year': 2021,
+              'ids': {'tmdb': '920'},
+            },
+            'seasons': [
+              {
+                'number': 1,
+                'episodes': [
+                  {'number': 1, 'watched_at': '2026-12-28T19:05:00Z'},
+                ],
+              },
+            ],
+          },
+        ],
+        'anime': <Object>[],
+      };
+      calls.clear();
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(calls, contains('GET /sync/all-items'));
+      expect(lastAllItems, contains('date_from='));
+      expect(calls.where((c) => c.contains('/sync/playback')), isEmpty, reason: 'playback stamp did not move');
+      final e = WatchProgress.find(media)!;
+      expect(e.seen('S1E1'), isTrue);
+      expect(e.inContinue, isFalse, reason: 'the stale partial must leave Continue watching');
+      expect(e.finished, isTrue);
+      await UpNext.initialize();
+      UpNext.lookUp(WatchProgress.entries.value);
+      for (var i = 0; i < 40 && UpNext.of(WatchProgress.find(media)!) == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(UpNext.of(WatchProgress.find(media)!)?.number, 2);
+    });
+
+    test('a summary-only watched delta still clears the local partial', () async {
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final media = show(920);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 1, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 12, 28, 18), episodes: {'S1E1': 0.3}),
+      ]);
+      stamp = activities(all: '2026-12-28T19:05:00Z');
+      allItems = {
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-12-28T19:05:00Z',
+            'last_watched': 'S01E01',
+            'next_to_watch': 'S01E02',
+            'watched_episodes_count': 1,
+            'show': {'title': 'Show 920', 'year': 2021, 'ids': {'tmdb': '920'}},
+          },
+        ],
+      };
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final e = WatchProgress.find(media)!;
+      expect(e.seen('S1E1'), isTrue, reason: 'summary last_watched must tick S1E1');
+      expect(e.inContinue, isFalse, reason: 'summary delta must clear the partial');
+    });
+
+    test('a watched delta whose episodes have no watched_at still clears the partial', () async {
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final media = show(920);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 1, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 12, 28, 18), episodes: {'S1E1': 0.3}),
+      ]);
+      stamp = activities(all: '2026-12-28T19:05:00Z');
+      allItems = {
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-12-28T19:05:00Z',
+            'last_watched': 'S01E01',
+            'watched_episodes_count': 1,
+            'show': {'title': 'Show 920', 'ids': {'tmdb': '920'}},
+            'seasons': [
+              {'number': 1, 'episodes': [{'number': 1}]},
+            ],
+          },
+        ],
+      };
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(media)!.inContinue, isFalse);
+    });
+
+    test('a leftover Simkl pause does not put back an episode just marked watched', () async {
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final media = show(920);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 1, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 12, 28, 18), episodes: {'S1E1': 0.3}),
+      ]);
+      stamp = activities(all: '2026-12-28T19:05:00Z', playback: '2026-12-28T19:05:00Z');
+      playbackBody = [
+        {
+          'progress': 30,
+          'paused_at': '2026-12-28T18:00:00Z',
+          'type': 'episode',
+          'episode': {'season': 1, 'number': 1},
+          'show': {'title': 'Show 920', 'ids': {'tmdb': '920'}},
+        },
+      ];
+      allItems = {
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-12-28T19:05:00Z',
+            'last_watched': 'S01E01',
+            'next_to_watch': 'S01E02',
+            'watched_episodes_count': 1,
+            'show': {'title': 'Show 920', 'ids': {'tmdb': '920'}},
+            'seasons': [
+              {'number': 1, 'episodes': [{'number': 1, 'watched_at': '2026-12-28T19:05:00Z'}]},
+            ],
+          },
+        ],
+      };
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(media)!.inContinue, isFalse, reason: 'a pause older than the watch must not reopen the episode');
+    });
+
+    test('a later local save of the same partial does not hide a newer remote watch', () async {
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final media = show(920);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 1, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 12, 28, 18), episodes: {'S1E1': 0.3}),
+      ]);
+      // the player wrote the same pause again after the episode was marked watched elsewhere
+      WatchProgress.record(media, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), season: 1, episode: 1);
+      stamp = activities(all: '2026-12-28T19:05:00Z');
+      allItems = {
+        'shows': [
+          {
+            'status': 'watching',
+            'last_watched_at': '2026-12-28T19:05:00Z',
+            'last_watched': 'S01E01',
+            'next_to_watch': 'S01E02',
+            'watched_episodes_count': 1,
+            'show': {'title': 'Show 920', 'ids': {'tmdb': '920'}},
+            'seasons': [
+              {'number': 1, 'episodes': [{'number': 1, 'watched_at': '2026-12-28T19:05:00Z'}]},
+            ],
+          },
+        ],
+      };
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(media)!.inContinue, isFalse, reason: 're-saving the same pause is not a rewatch');
+    });
+
     test('a status backfill re-reads playback even when a playback stamp is already saved', () async {
       final p = await SharedPreferences.getInstance();
       await p.setString('trackers.simkl.watched2.cursor', '2026-10-28T06:00:00Z');
@@ -928,7 +1109,7 @@ void main() {
       final media = show(931);
       final watched = t('2026-12-28T18:00:00Z');
       final rewatch = t('2026-12-28T19:00:00Z');
-      final old = WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: rewatch, episodes: {'S1E2': 0.3});
+      final old = WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: rewatch, playedAt: rewatch, episodes: {'S1E2': 0.3});
       final e = WatchProgress.withWatched(old, media, {'S1E2': watched})!;
       expect(e.inContinue, isTrue);
       expect(e.position, const Duration(minutes: 12));

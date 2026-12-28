@@ -26,6 +26,7 @@ WatchEntry entry({
   media: media,
   season: season,
   episode: episode,
+  playedAt: updated,
   position: Duration(minutes: position),
   duration: Duration(minutes: duration),
   updated: updated,

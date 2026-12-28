@@ -301,7 +301,7 @@ class LibraryImport {
       if ((minutes == null || minutes <= 0) && t.kind == MediaKind.show) minutes = await _episodeRuntime(t);
       minutes = resumeMinutes(t, minutes);
       final d = Duration(minutes: minutes);
-      entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * ((t.progress ?? 0) / 100), duration: d, updated: t.at));
+      entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * ((t.progress ?? 0) / 100), duration: d, updated: t.at, playedAt: t.at));
     }
     // a finished title whose History stamp is newer must not hide a later pause of another
     // episode; only a later watch of this same film or episode, or newer unfinished progress
