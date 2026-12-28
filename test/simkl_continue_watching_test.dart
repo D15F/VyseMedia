@@ -235,6 +235,44 @@ void main() {
       ]);
       expect(SimklWatching.holds('tv/701'), isFalse);
     });
+
+    test('a dropped or hold show watched within 90 days stays off Continue watching', () async {
+      await UpNext.initialize();
+      final dropped = show(801);
+      final held = show(802);
+      final now = DateTime.now();
+      WatchProgress.merge([
+        WatchEntry(media: dropped, season: 1, episode: 2, position: const Duration(minutes: 45), duration: const Duration(minutes: 45), updated: now, episodes: {'S1E2': 1}),
+        WatchEntry(media: held, season: 1, episode: 3, position: const Duration(minutes: 45), duration: const Duration(minutes: 45), updated: now, episodes: {'S1E3': 1}),
+      ]);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: now, tmdb: 801, season: 1, episode: 2, status: 'dropped', nextSeason: 1, nextEpisode: 3),
+        RemoteTitle(kind: MediaKind.show, at: now, tmdb: 802, season: 1, episode: 3, status: 'hold', nextSeason: 1, nextEpisode: 4),
+      ]);
+      expect(UpNext.of(WatchProgress.find(dropped)!), isNull);
+      expect(UpNext.of(WatchProgress.find(held)!), isNull);
+      expect(UpNext.couldHaveNext(WatchProgress.find(dropped)!), isFalse);
+      expect(SimklWatching.hiddenFromContinue('tv/801'), isTrue);
+      expect(SimklWatching.hiddenFromContinue('tv/802'), isTrue);
+    });
+
+    test('moving a show back from hold or dropped to watching restores Up next', () async {
+      await UpNext.initialize();
+      final media = show(803);
+      final now = DateTime.now();
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 45), duration: const Duration(minutes: 45), updated: now, episodes: {'S1E2': 1}),
+      ]);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: now, tmdb: 803, season: 1, episode: 2, status: 'hold', nextSeason: 1, nextEpisode: 3),
+      ]);
+      expect(UpNext.couldHaveNext(WatchProgress.find(media)!), isFalse);
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: now, tmdb: 803, season: 1, episode: 2, status: 'watching', nextSeason: 1, nextEpisode: 3),
+      ]);
+      expect(SimklWatching.hiddenFromContinue('tv/803'), isFalse);
+      expect(UpNext.couldHaveNext(WatchProgress.find(media)!), isTrue);
+    });
   });
 
   group('plan-aware polling', () {
@@ -282,6 +320,7 @@ void main() {
         return b.lastWatched.compareTo(a.lastWatched);
       });
       expect(all.first.status, 'watching');
+      expect(watching.status == 'watching', isTrue);
     });
   });
 
@@ -293,6 +332,7 @@ void main() {
     var stamp = activities();
     var plan = 'free';
     var settingsCalls = 0;
+    String? lastAllItems;
 
     FakeReply? tmdb(String method, Uri u) {
       if (u.host == 'graphql.anilist.co') {
@@ -350,6 +390,7 @@ void main() {
       stamp = activities();
       plan = 'free';
       settingsCalls = 0;
+      lastAllItems = null;
       await TokenStore.write(
         TrackerId.simkl,
         TrackerToken(access: 'tok', refresh: 'ref', expiresAt: DateTime.now().add(const Duration(days: 6)), userId: '', userName: 'n', clientId: 'c', createdAt: DateTime.now()),
@@ -359,7 +400,10 @@ void main() {
         final path = req.url.path;
         if (path.endsWith('/sync/activities')) return http.Response(json.encode(stamp), 200);
         if (path.endsWith('/sync/playback')) return http.Response(json.encode(playbackBody), 200);
-        if (path.contains('/sync/all-items')) return http.Response(json.encode(allItems), 200);
+        if (path.contains('/sync/all-items')) {
+          lastAllItems = req.url.toString();
+          return http.Response(json.encode(allItems), 200);
+        }
         if (path.endsWith('/users/settings')) {
           settingsCalls++;
           return http.Response(json.encode({'user': {'name': 'n'}, 'account': {'type': plan}}), 200);
@@ -556,6 +600,59 @@ void main() {
       };
       await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
       expect(SimklWatching.holds('tv/615'), isFalse);
+    });
+
+    test('a playback row for a dropped or hold show is not shown in Continue watching', () async {
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: t('2026-10-28T05:22:12Z'), tmdb: 298505, status: 'dropped'),
+      ]);
+      playbackBody = [pausedShow];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(show(298505))?.inContinue ?? false, isFalse);
+      expect(SimklWatching.hiddenFromContinue('tv/298505'), isTrue);
+
+      await SimklWatching.remember([
+        RemoteTitle(kind: MediaKind.show, at: t('2026-10-28T05:22:12Z'), tmdb: 298505, status: 'hold'),
+      ]);
+      stamp = activities(all: '2026-10-29T06:00:00Z', playback: '2026-10-29T05:00:00Z');
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(WatchProgress.find(show(298505))?.inContinue ?? false, isFalse);
+    });
+
+    test('an existing install with a cursor but no status map backfills the whole library', () async {
+      final p = await SharedPreferences.getInstance();
+      await p.setString('trackers.simkl.watched2.cursor', '2026-10-28T06:00:00Z');
+      await p.setString('trackers.simkl.watched2.playback', '2026-10-28T05:22:13Z|2026-10-28T05:22:13Z|2026-10-28T05:22:13Z');
+      expect(SimklWatching.statusesSeeded, isFalse);
+      allItems = {
+        'movies': <Object>[],
+        'anime': <Object>[],
+        'shows': [
+          {
+            'status': 'dropped',
+            'last_watched_at': '2026-05-04T19:40:59Z',
+            'last_watched': 'S01E02',
+            'watched_episodes_count': 2,
+            'show': {
+              'title': 'Old Drop',
+              'ids': {'tmdb': '801'},
+            },
+            'seasons': [
+              {
+                'number': 1,
+                'episodes': [
+                  {'number': 2, 'watched_at': '2026-05-04T19:40:59Z'},
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      playbackBody = [];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(lastAllItems, contains('date_from=${Uri.encodeQueryComponent(WatchedSync.firstLook.toIso8601String())}'));
+      expect(SimklWatching.statusesSeeded, isTrue);
+      expect(SimklWatching.hiddenFromContinue('tv/801'), isTrue);
     });
   });
 }

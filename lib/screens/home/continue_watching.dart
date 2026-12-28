@@ -13,6 +13,7 @@ import '../../core/tv_theme.dart';
 import '../../data/catalog/meta_addons.dart';
 import '../../data/catalog/tmdb.dart';
 import '../../data/playback/watch_progress.dart';
+import '../../data/trackers/simkl_watching.dart';
 import '../player/player_page.dart';
 import '../../dpad/dpad_reveal.dart';
 import '../../dpad/dpad_traversal.dart';
@@ -92,6 +93,8 @@ class _ContinueWatchingRowState extends State<ContinueWatchingRow> {
     final shown = <String, PlayerEpisode>{};
     for (final e in all) {
       if (e.inContinue) {
+        // a pause Simkl left behind after the show was put on hold or dropped
+        if (SimklWatching.hiddenFromContinue(e.media.key)) continue;
         entries.add((entry: e, next: null));
         continue;
       }

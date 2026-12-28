@@ -66,6 +66,8 @@ abstract final class UpNext {
   /// Whether [e] is a show that could have an episode after the one it's on.
   static bool couldHaveNext(WatchEntry e, [DateTime? now]) {
     if (e.season == null || e.episode == null || !e.media.isTv || !e.finished || e.hidden) return false;
+    // on hold or dropped on Simkl: off Continue watching, and no TMDB or AniList lookup
+    if (SimklWatching.hiddenFromContinue(e.media.key)) return false;
     // a show Simkl still lists as watching stays on the row past [window]
     if (SimklWatching.holds(e.media.key)) return true;
     return (now ?? DateTime.now()).difference(e.updated) < window;

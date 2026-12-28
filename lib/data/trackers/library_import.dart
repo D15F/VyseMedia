@@ -30,6 +30,8 @@ class ImportPlan {
     this.watched = const [],
     this.more = const [],
     this.watching = const [],
+    this.library = const [],
+    this.idsComplete = true,
     this.cursor,
   });
 
@@ -53,6 +55,12 @@ class ImportPlan {
 
   /// Simkl titles still on the watching list, with the next episode Simkl named.
   final List<RemoteTitle> watching;
+
+  /// Every Simkl title from the library read, so list statuses can be kept for Continue watching.
+  final List<RemoteTitle> library;
+
+  /// Whether every TMDB / AniList lookup for this plan succeeded.
+  final bool idsComplete;
 
   /// The watchlist as it stands, to follow from now on.
   final Set<String> baseline;
@@ -101,7 +109,7 @@ class LibraryImport {
   static Future<ImportPlan> plan(TrackerId id) async {
     final lib = await _pull(id);
     final everything = [...lib.watchlist, ...lib.history, ...lib.resume, ...lib.listed];
-    await _resolveIds(everything, lookups: _importLookups);
+    final idsComplete = await _resolveIds(everything, lookups: _importLookups);
     final saved = MyList.saved.value, seen = <String>{};
     final list = [
       for (final t in lib.watchlist)
@@ -120,8 +128,8 @@ class LibraryImport {
     }
     final watched = whole.values.where((t) => adds(entries[t.key], t.watched)).toList()
       ..sort((a, b) {
-        final aw = a.status == 'watching' || a.status == 'hold' ? 0 : 1;
-        final bw = b.status == 'watching' || b.status == 'hold' ? 0 : 1;
+        final aw = a.status == 'watching' ? 0 : 1;
+        final bw = b.status == 'watching' ? 0 : 1;
         if (aw != bw) return aw - bw;
         return b.lastWatched.compareTo(a.lastWatched);
       });
@@ -140,8 +148,8 @@ class LibraryImport {
     // Simkl's paused list is Continue Watching itself: every resume point comes in. Trakt and
     // AniList still keep the newest [resumeCap], so History stays light.
     final paused = fresh.where((t) => t.progress != null).toList();
-    final active = watched.where((t) => t.status == 'watching' || t.status == 'hold').toList();
-    final rest = watched.where((t) => t.status != 'watching' && t.status != 'hold').toList();
+    final active = watched.where((t) => t.status == 'watching').toList();
+    final rest = watched.where((t) => t.status != 'watching').toList();
     final room = (libraryCap - active.length).clamp(0, libraryCap);
     return ImportPlan(
       id,
@@ -151,6 +159,8 @@ class LibraryImport {
       watched: [...active, ...rest.take(room)],
       more: rest.skip(room).toList(),
       watching: [for (final t in lib.watchlist) if (t.status == 'watching') t],
+      library: id == TrackerId.simkl ? everything : const [],
+      idsComplete: idsComplete,
       baseline: {for (final t in lib.watchlist) ?t.key},
       found: {for (final t in everything) ?t.key}.length,
       cursor: lib.cursor,
@@ -259,12 +269,16 @@ class LibraryImport {
       WatchProgress.merge(entries);
       n += entries.length;
       n += await applyResume(p.resume, media: media);
-      if (p.id == TrackerId.simkl) {
-        await SimklWatching.remember([...p.watching, ...p.watched, ...p.more, ...p.list]);
+    }
+    if (p.id == TrackerId.simkl && (list || watched)) {
+      await SimklWatching.remember([...p.library, ...p.watching, ...p.watched, ...p.more, ...p.list]);
+      if (p.idsComplete) await SimklWatching.markStatusesSeeded();
+      if (watched) {
         WatchProgress.hold({
-          ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+          ...WatchProgress.entries.value.where((e) => e.inContinue && !SimklWatching.hiddenFromContinue(e.media.key)).map((e) => e.media.key),
           ...SimklWatching.keys,
-          for (final t in p.resume) ?t.key,
+          for (final t in p.resume)
+            if (t.key != null && !SimklWatching.hiddenFromContinue(t.key!)) t.key!,
         });
       }
     }
@@ -276,9 +290,11 @@ class LibraryImport {
   /// stand-in length so the title still appears, instead of being dropped.
   static Future<int> applyResume(List<RemoteTitle> resume, {Map<String, ({Media media, int? runtime})>? media}) async {
     if (resume.isEmpty) return 0;
+    await SimklWatching.initialize();
     final found = media ?? await _media(resume);
     final entries = <WatchEntry>[];
     for (final t in resume) {
+      if (t.key != null && SimklWatching.hiddenFromContinue(t.key!)) continue;
       final m = found[t.key];
       if (m == null) continue;
       var minutes = t.runtime ?? m.runtime;

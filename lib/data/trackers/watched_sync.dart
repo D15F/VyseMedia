@@ -98,18 +98,23 @@ class WatchedSync {
 
   static Future<int> _simkl(SharedPreferences p) async {
     const id = TrackerId.simkl;
-    final cursor = p.getString(_k(id, 'cursor'));
+    await SimklWatching.initialize();
+    // installs that already synced on this branch have a cursor but no status map: read the
+    // whole library once so hold/dropped titles already in History leave Continue watching
+    final backfill = !SimklWatching.statusesSeeded;
+    final cursor = backfill ? null : p.getString(_k(id, 'cursor'));
     final savedPlayback = p.getString(_k(id, 'playback'));
     final r = await SimklTracker.watchedSince(cursor, from: firstLook.toIso8601String());
     await SimklTracker.syncPlan(r.settings);
     var n = 0;
     var idsOk = true;
-    if (r.watched.isNotEmpty || r.watching.isNotEmpty) {
+    if (r.watched.isNotEmpty || r.watching.isNotEmpty || backfill) {
       idsOk = await LibraryImport.resolveIds([...r.watched, ...r.watching], wide: cursor == null);
       n += await apply(r.watched, first: cursor == null, resolved: true);
       await SimklWatching.remember(r.watching);
+      if (backfill && idsOk) await SimklWatching.markStatusesSeeded();
       WatchProgress.hold({
-        ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+        ...WatchProgress.entries.value.where((e) => e.inContinue && !SimklWatching.hiddenFromContinue(e.media.key)).map((e) => e.media.key),
         ...SimklWatching.keys,
       });
     }
@@ -126,9 +131,10 @@ class WatchedSync {
       // watching here too, unless this device recorded newer progress after that pause
       if (playOk) n += await _reconcilePlayback(p, resume);
       WatchProgress.hold({
-        ...WatchProgress.entries.value.where((e) => e.inContinue).map((e) => e.media.key),
+        ...WatchProgress.entries.value.where((e) => e.inContinue && !SimklWatching.hiddenFromContinue(e.media.key)).map((e) => e.media.key),
         ...SimklWatching.keys,
-        for (final t in resume) ?t.key,
+        for (final t in resume)
+          if (t.key != null && !SimklWatching.hiddenFromContinue(t.key!)) t.key!,
       });
       if (playOk && r.playback != null) await p.setString(_k(id, 'playback'), r.playback!);
     }
