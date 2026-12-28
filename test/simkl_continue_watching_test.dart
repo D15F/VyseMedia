@@ -377,7 +377,24 @@ void main() {
           ],
         });
       }
-      return FakeReply.json({});
+      if (u.path.endsWith('/tv/920')) {
+        return FakeReply.json({
+          'id': 920,
+          'name': 'Show 920',
+          'seasons': [
+            {'season_number': 1, 'episode_count': 4, 'name': 'Season 1'},
+          ],
+          'videos': {'results': <Object>[]},
+        });
+      }
+      if (u.path.contains('/tv/920/season/1')) {
+        return FakeReply.json({
+          'episodes': [
+            for (var n = 1; n <= 4; n++) {'episode_number': n, 'name': 'Episode $n', 'air_date': '2020-01-0$n', 'runtime': 45},
+          ],
+        });
+      }
+      return FakeReply.json({'videos': {'results': <Object>[]}});
     }
 
     setUpAll(() => HttpOverrides.global = FakeHttp((method, u) => tmdb(method, u)));
@@ -722,6 +739,93 @@ void main() {
       expect(WatchProgress.find(media)!.finished, isTrue);
     });
 
+    test('a stale Ep 5 pause is skipped when Ep 6 was finished or marked later', () async {
+      final media = show(910);
+      final pause = DateTime.utc(2026, 10, 28, 14);
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 6,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 45),
+          updated: DateTime.utc(2026, 10, 28, 14, 5),
+          episodes: {'S1E5': 1, 'S1E6': 1},
+        ),
+      ]);
+      expect(
+        await LibraryImport.applyResume(
+          [RemoteTitle(kind: MediaKind.show, at: pause, tmdb: 910, season: 1, episode: 5, progress: 40, runtime: 45)],
+          media: {'tv/910': (media: media, runtime: 45)},
+        ),
+        0,
+      );
+      WatchProgress.entries.value = const [];
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 5,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 45),
+          updated: pause,
+          episodes: {'S1E5': 1},
+          marks: {'S1E6': DateTime.utc(2026, 10, 28, 14, 5).millisecondsSinceEpoch},
+        ),
+      ]);
+      expect(
+        await LibraryImport.applyResume(
+          [RemoteTitle(kind: MediaKind.show, at: pause, tmdb: 910, season: 1, episode: 5, progress: 40, runtime: 45)],
+          media: {'tv/910': (media: media, runtime: 45)},
+        ),
+        0,
+      );
+    });
+
+    test('a newer Ep 1 pause beats an earlier Ep 2 finish', () async {
+      final media = show(911);
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 2,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 45),
+          updated: DateTime.utc(2026, 10, 28, 14),
+          episodes: {'S1E2': 1},
+        ),
+      ]);
+      final n = await LibraryImport.applyResume(
+        [RemoteTitle(kind: MediaKind.show, at: DateTime.utc(2026, 10, 28, 14, 10), tmdb: 911, season: 1, episode: 1, progress: 30, runtime: 45)],
+        media: {'tv/911': (media: media, runtime: 45)},
+      );
+      expect(n, 1);
+      expect((WatchProgress.find(media)!.season, WatchProgress.find(media)!.episode), (1, 1));
+      expect(WatchProgress.find(media)!.inContinue, isTrue);
+    });
+
+    test('an earlier Ep 2 mark does not block an Ep 5 pause', () async {
+      final media = show(912);
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 4,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 45),
+          updated: DateTime.utc(2026, 10, 28, 13),
+          episodes: {'S1E2': 1, 'S1E4': 1},
+          marks: {'S1E2': DateTime.utc(2026, 10, 28, 14, 5).millisecondsSinceEpoch},
+        ),
+      ]);
+      final n = await LibraryImport.applyResume(
+        [RemoteTitle(kind: MediaKind.show, at: DateTime.utc(2026, 10, 28, 14), tmdb: 912, season: 1, episode: 5, progress: 25, runtime: 45)],
+        media: {'tv/912': (media: media, runtime: 45)},
+      );
+      expect(n, 1);
+      expect(WatchProgress.find(media)!.episode, 5);
+    });
+
     test('newer unfinished progress here is kept', () async {
       final media = film(902);
       WatchProgress.merge([
@@ -733,6 +837,29 @@ void main() {
       );
       expect(n, 0);
       expect(WatchProgress.find(media)!.fraction, closeTo(0.50, 0.01));
+    });
+  });
+
+  group('Up next skips episodes already watched', () {
+    test('finishing Ep 1 offers Ep 3 when Ep 2 is already watched', () async {
+      await UpNext.initialize();
+      final media = show(920);
+      WatchProgress.merge([
+        WatchEntry(
+          media: media,
+          season: 1,
+          episode: 1,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 45),
+          updated: DateTime.now(),
+          episodes: {'S1E1': 1, 'S1E2': 1},
+        ),
+      ]);
+      UpNext.lookUp(WatchProgress.entries.value);
+      for (var i = 0; i < 40 && UpNext.of(WatchProgress.find(media)!) == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(UpNext.of(WatchProgress.find(media)!)?.number, 3);
     });
   });
 }

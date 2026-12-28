@@ -722,7 +722,26 @@ class WatchProgress {
         final watchedLater = mark > 0 && mark >= w.updated.millisecondsSinceEpoch;
         final finishedHere = old.season == w.season && old.episode == w.episode && old.finished && !old.updated.isBefore(w.updated);
         final filmDone = item == film && old.finished && !old.updated.isBefore(w.updated);
-        if (watchedLater || finishedHere || filmDone) continue;
+        var laterDone = false;
+        if (w.season != null && w.episode != null) {
+          bool later(int s, int n) => s > w.season! || (s == w.season && n > w.episode!);
+          laterDone = old.season != null &&
+              old.episode != null &&
+              later(old.season!, old.episode!) &&
+              old.finished &&
+              !old.updated.isBefore(w.updated);
+          if (!laterDone) {
+            for (final MapEntry(:key, :value) in old.marks.entries) {
+              if (value <= 0 || value < w.updated.millisecondsSinceEpoch) continue;
+              final se = RegExp(r'^S(\d+)E(\d+)$').firstMatch(key);
+              if (se != null && later(int.parse(se[1]!), int.parse(se[2]!))) {
+                laterDone = true;
+                break;
+              }
+            }
+          }
+        }
+        if (watchedLater || finishedHere || filmDone || laterDone) continue;
         if (old.inContinue && old.updated.isAfter(w.updated)) continue;
       }
       final episodes = {...?old?.episodes};
