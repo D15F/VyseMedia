@@ -521,9 +521,9 @@ void main() {
       await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch);
       calls.clear();
       await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl);
-      expect(calls, isEmpty, reason: 'foreground resume keeps the 15-minute wait');
+      expect(calls, isEmpty, reason: 'the periodic poll keeps the 15-minute wait');
       await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
-      expect(calls, isNotEmpty, reason: 'cold launch bypasses the 15-minute wait');
+      expect(calls, isNotEmpty, reason: 'cold launch and foreground resume bypass the 15-minute wait');
 
       calls.clear();
       await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(seconds: 10)).millisecondsSinceEpoch);
@@ -860,6 +860,101 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 25));
       }
       expect(UpNext.of(WatchProgress.find(media)!)?.number, 3);
+    });
+  });
+
+  group('foreground resume, watched marks, UTC times, and playback', () {
+    var calls = <String>[];
+    var plan = 'vip';
+
+    setUp(() async {
+      calls = [];
+      plan = 'vip';
+      await TokenStore.write(
+        TrackerId.simkl,
+        TrackerToken(access: 'tok', refresh: 'ref', expiresAt: DateTime.now().add(const Duration(days: 6)), userId: '', userName: 'n', clientId: 'c', createdAt: DateTime.now()),
+      );
+      SimklTracker.debugClient = MockClient((req) async {
+        calls.add('${req.method} ${req.url.path}');
+        final path = req.url.path;
+        if (path.endsWith('/sync/activities')) {
+          return http.Response(json.encode(activities()), 200);
+        }
+        if (path.endsWith('/sync/playback')) return http.Response('[]', 200);
+        if (path.contains('/sync/all-items')) {
+          return http.Response(json.encode({'movies': <Object>[], 'shows': <Object>[], 'anime': <Object>[]}), 200);
+        }
+        if (path.endsWith('/users/settings')) {
+          return http.Response(json.encode({'user': {'name': 'n'}, 'account': {'type': plan}}), 200);
+        }
+        return http.Response('{}', 200);
+      });
+    });
+
+    test('coming back to the app on PRO looks again after 30 seconds; free keeps its cooldown', () async {
+      plan = 'vip';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch);
+      calls.clear();
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
+      expect(calls, isNotEmpty, reason: 'foreground resume on VIP checks after the 30-second floor');
+
+      plan = 'free';
+      SimklTracker.accountType = 'free';
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch);
+      calls.clear();
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
+      expect(calls, isEmpty, reason: 'free keeps the 60-minute cooldown on resume');
+    });
+
+    test('a remote watch is stored, and a stale partial watch of that episode leaves Continue watching', () {
+      final media = show(930);
+      final started = t('2026-12-28T18:00:00Z');
+      final watched = t('2026-12-28T19:00:00Z');
+      final old = WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: started, episodes: {'S1E2': 0.3});
+      final e = WatchProgress.withWatched(old, media, {'S1E2': watched})!;
+      expect(e.marks['S1E2'], watched.millisecondsSinceEpoch);
+      expect(e.finished, isTrue);
+      expect(e.inContinue, isFalse);
+
+      final ticked = WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: started, episodes: {'S1E2': 1});
+      final done = WatchProgress.withWatched(ticked, media, {'S1E2': watched})!;
+      expect(done.inContinue, isFalse, reason: 'already ticked, but the partial watch is stale');
+      expect(done.marks['S1E2'], watched.millisecondsSinceEpoch);
+    });
+
+    test('a rewatch started after the remote watch stays on Continue watching', () {
+      final media = show(931);
+      final watched = t('2026-12-28T18:00:00Z');
+      final rewatch = t('2026-12-28T19:00:00Z');
+      final old = WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 12), duration: const Duration(minutes: 45), updated: rewatch, episodes: {'S1E2': 0.3});
+      final e = WatchProgress.withWatched(old, media, {'S1E2': watched})!;
+      expect(e.inContinue, isTrue);
+      expect(e.position, const Duration(minutes: 12));
+      expect(e.marks['S1E2'], watched.millisecondsSinceEpoch);
+    });
+
+    test('a timezone-less Simkl time is read as UTC', () {
+      expect(asTime('2026-12-28 19:00:00'), DateTime.utc(2026, 12, 28, 19));
+      expect(asTime('2026-12-28T19:00:00'), DateTime.utc(2026, 12, 28, 19));
+      expect(asTime('2026-12-28T19:00:00Z'), DateTime.utc(2026, 12, 28, 19));
+      expect(asTime('2026-12-28T21:00:00+02:00'), DateTime.utc(2026, 12, 28, 19));
+    });
+
+    test('starting playback looks at Simkl when the last check is older than 30 seconds', () async {
+      plan = 'vip';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(seconds: 10)).millisecondsSinceEpoch);
+      calls.clear();
+      await WatchedSync.beforePlayback();
+      expect(calls, isEmpty, reason: 'a check from the last 30 seconds is enough');
+
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 2)).millisecondsSinceEpoch);
+      calls.clear();
+      await WatchedSync.beforePlayback();
+      expect(calls, isNotEmpty, reason: 'an older check is refreshed before playback');
     });
   });
 }

@@ -113,9 +113,11 @@ void main() {
   });
 
   group('watched elsewhere (Trakt, Simkl)', () {
-    test('a union: something already watched here is left alone', () {
+    test('a union: something already watched here keeps its place, and the watch time is kept', () {
       final old = entry(media: show, season: 1, episode: 2, position: 40, updated: at(5), episodes: {'S1E2': 1});
-      expect(WatchProgress.withWatched(old, show, {'S1E2': at(9)}), isNull, reason: 'nothing changes, so nothing goes anywhere');
+      final e = WatchProgress.withWatched(old, show, {'S1E2': at(9)})!;
+      expect(e.marks['S1E2'], at(9).millisecondsSinceEpoch);
+      expect((e.episode, e.finished, e.updated), (2, true, at(5)));
     });
 
     test('marked unwatched here after the watch there: stays unwatched', () {
@@ -147,7 +149,10 @@ void main() {
 
     test('a film being watched again here is not finished by an older watch there', () {
       final old = entry(media: film, position: 20, duration: 100, updated: at(30));
-      expect(WatchProgress.withWatched(old, film, {WatchProgress.film: at(5)}), isNull);
+      final kept = WatchProgress.withWatched(old, film, {WatchProgress.film: at(5)})!;
+      expect(kept.inContinue, isTrue);
+      expect(kept.position, const Duration(minutes: 20));
+      expect(kept.marks[WatchProgress.film], at(5).millisecondsSinceEpoch);
       final e = WatchProgress.withWatched(old, film, {WatchProgress.film: at(40)})!;
       expect(e.finished, isTrue);
     });
@@ -162,10 +167,10 @@ void main() {
     test('applyWatched puts them in History, newest first, and counts what changed', () {
       WatchProgress.markFilm(film, watched: true, at: at(0));
       final n = WatchProgress.applyWatched([
-        (media: film, items: {WatchProgress.film: at(50)}, runtime: null), // already watched: no change
+        (media: film, items: {WatchProgress.film: at(50)}, runtime: null), // already watched: only the watch time is kept
         (media: show, items: {'S1E1': at(20)}, runtime: null),
       ]);
-      expect(n, 1);
+      expect(n, 2);
       expect(WatchProgress.entries.value.map((e) => e.media.key), [show.key, film.key]);
     });
   });

@@ -96,7 +96,19 @@ class RemoteLibrary {
 
 int? asInt(Object? v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}');
 
-DateTime? asTime(Object? v) => v is String ? DateTime.tryParse(v) : null;
+/// Simkl times are UTC. A string with no zone (`Z` or `±HH:MM`) is read as UTC, not as this
+/// device's local time, so a pause is not compared against the wrong clock.
+DateTime? asTime(Object? v) {
+  if (v is! String) return null;
+  final s = v.trim();
+  if (s.isEmpty) return null;
+  final iso = s.contains('T') ? s : s.replaceFirst(' ', 'T');
+  final parsed = DateTime.tryParse(iso);
+  if (parsed == null) return null;
+  final zoned = iso.endsWith('Z') || RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(iso);
+  if (zoned) return parsed.toUtc();
+  return DateTime.utc(parsed.year, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second, parsed.millisecond, parsed.microsecond);
+}
 
 /// "S01E04" (Simkl) as a season and episode.
 (int, int)? parseEpisode(Object? v) {

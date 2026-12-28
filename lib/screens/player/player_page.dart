@@ -53,6 +53,7 @@ import '../../mpv/support/relay_log.dart';
 import '../../data/playback/watch_progress.dart';
 import '../../data/trackers/media_ref.dart';
 import '../../data/trackers/tracker_hub.dart';
+import '../../data/trackers/watched_sync.dart';
 import '../../data/subtitles/auto_sync.dart';
 import '../../data/subtitles/mkv_subtitle_index.dart';
 import '../../data/subtitles/sound_listener.dart';
@@ -118,6 +119,8 @@ class PlayerEpisode {
 /// [again]: picked up from Continue watching. With Streaming mode off, the source it was last
 /// played from plays again when its addon still has it (LastSource).
 Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episode, int? runtime, bool party = false, bool again = false}) async {
+  await WatchedSync.beforePlayback();
+  if (!context.mounted) return;
   if (media.anime) {
     // from My List, Continue watching or History: the anime player, with AniList's details
     final Anime a;
@@ -175,15 +178,18 @@ Future<void> openPlayer(BuildContext context, Media media, {PlayerEpisode? episo
 
 /// Plays episode [episode] of an anime from the anime servers. It's saved to Continue watching
 /// and History (and synced) like any title, and in a room you own it plays for the room.
-Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, int? episodes, Map<int, String> names = const {}, bool again = false}) {
+Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, int? episodes, Map<int, String> names = const {}, bool again = false}) async {
+  await WatchedSync.beforePlayback();
+  if (!context.mounted) return;
   final ep = a.isMovie ? null : PlayerEpisode(season: 0, number: episode, name: names[episode]);
   if (Rooms.mine.value?.iOwn == true && AppSettings.streamingMode.value) {
     final at = WatchProgress.resumeSeconds(a.media, season: ep?.season, episode: ep?.number);
     unawaited(WatchParty.host(a.media, season: ep?.season, episode: ep?.number, episodeName: ep?.name, position: at).catchError((Object _) {}));
-    return openRoom(Navigator.of(context), theater: true);
+    await openRoom(Navigator.of(context), theater: true);
+    return;
   }
   if (!AppSettings.streamingMode.value) {
-    return openSources(
+    await openSources(
       context,
       a.media,
       episode: ep,
@@ -191,8 +197,9 @@ Future<void> openAnimePlayer(BuildContext context, Anime a, {int episode = 1, in
       anime: AnimeTarget(a, episodes: episodes ?? a.aired ?? a.episodes, names: names),
       again: again ? LastSource.of(a.media) : null,
     );
+    return;
   }
-  return Navigator.of(context, rootNavigator: true).push(PageRouteBuilder(
+  await Navigator.of(context, rootNavigator: true).push(PageRouteBuilder(
     transitionDuration: const Duration(milliseconds: 360),
     reverseTransitionDuration: const Duration(milliseconds: 260),
     pageBuilder: (_, _, _) => PlayerPage(
@@ -2211,6 +2218,8 @@ class _PlayerPageState extends State<_PlayerView> with WidgetsBindingObserver {
     final ep = _ep;
     final viaNext = _nextPressed; // only this load: an episode picked in the list isn't "next"
     _nextPressed = false;
+    await WatchedSync.beforePlayback();
+    if (!mounted || id != _loadId) return;
     final saved = widget.server != null ? null : WatchProgress.find(widget.media);
     final room = widget.party ? WatchParty.state.value : null;
     if (_follower &&

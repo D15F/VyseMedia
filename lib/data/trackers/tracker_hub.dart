@@ -110,7 +110,7 @@ class TrackerHub {
       await WatchedSync.pull(on: _watchedOn, launch: true);
       unawaited(LibraryImport.follow());
     }));
-    _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(WatchedSync.pull(on: _watchedOn)));
+    _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(WatchedSync.pull(on: _watchedOn, launch: true)));
   }
 
   /// The updates waiting, what was counted, and each service's sign-in.

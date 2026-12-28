@@ -543,31 +543,45 @@ class WatchProgress {
     final episodes = {...?old?.episodes};
     final marks = {...?old?.marks};
     final took = <String, DateTime>{};
+    var marksChanged = false;
+    final current = old?.season == null || old?.episode == null ? (old != null && !old.media.isTv ? film : null) : itemKey(season: old!.season, episode: old.episode);
+    DateTime? finishAt;
     for (final MapEntry(key: k, value: at) in items.entries) {
       final m = marks[k];
       if (m != null && m < 0 && -m >= _ms(at)) continue; // marked unwatched here since
+      // keep the latest remote watch time, so a later sync can tell a rewatch from a stale pause
+      if (m == null || m < _ms(at)) {
+        marks[k] = _ms(at);
+        marksChanged = true;
+      }
+      final already = k == film ? (old?.finished ?? false) : (episodes[k] ?? 0) >= finishedAt;
+      // a partial watch here ends when the same film or episode was watched there at or after
+      // this device's last update; a rewatch started after that watch stays on the go
+      if (old != null && old.inContinue && k == current && !old.updated.isAfter(at)) finishAt = at;
       if (k == film) {
-        if (old != null && (old.finished || (old.inContinue && !at.isAfter(old.updated)))) continue; // seen, or being watched again here
-      } else {
-        if ((episodes[k] ?? 0) >= finishedAt) continue;
+        if (old != null && old.finished && finishAt == null) continue;
+        if (old != null && old.inContinue && old.updated.isAfter(at)) continue;
+      } else if (already && finishAt == null) {
+        continue;
+      } else if (!already) {
         episodes[k] = 1;
       }
-      if (m != null && m < 0) marks[k] = _ms(at);
       took[k] = at;
     }
-    if (took.isEmpty) return null;
-    final last = took.entries.reduce((a, b) => b.value.isAfter(a.value) ? b : a);
-    final newer = old == null || last.value.isAfter(old.updated);
-    final updated = newer ? last.value : old.updated;
-    if (last.key == film) {
+    if (took.isEmpty && finishAt == null && !marksChanged) return null;
+    if (took.isEmpty && finishAt == null) return old!.copyWith(marks: marks);
+    final last = took.isEmpty ? MapEntry(current ?? film, finishAt!) : took.entries.reduce((a, b) => b.value.isAfter(a.value) ? b : a);
+    final newer = old == null || last.value.isAfter(old.updated) || finishAt != null;
+    final updated = newer ? (finishAt ?? last.value) : old.updated;
+    if (last.key == film || (finishAt != null && current == film)) {
       final d = old != null && old.duration > Duration.zero ? old.duration : Duration(minutes: runtime ?? 100);
       if (old == null) return WatchEntry(media: media, position: d, duration: d, updated: updated, marks: marks);
       return old.copyWith(position: d, duration: d, updated: updated, marks: marks);
     }
-    final current = old?.season == null || old?.episode == null ? null : itemKey(season: old!.season, episode: old.episode);
-    if (old == null || (newer && (last.key == current || !old.inContinue))) {
-      final se = RegExp(r'^S(\d+)E(\d+)$').firstMatch(last.key)!;
-      final on = last.key == current ? old : null; // finished where it was
+    if (old == null || finishAt != null || (newer && (last.key == current || !old.inContinue))) {
+      final key = finishAt != null && current != null ? current : last.key;
+      final se = RegExp(r'^S(\d+)E(\d+)$').firstMatch(key)!;
+      final on = key == current ? old : null; // finished where it was
       final d = on != null && on.duration > Duration.zero ? on.duration : Duration(minutes: runtime ?? 45);
       return WatchEntry(
         media: old?.media ?? media,

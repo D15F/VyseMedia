@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../app_settings.dart';
 import '../catalog/tmdb.dart' show Media;
 import '../playback/watch_progress.dart';
 import 'library_import.dart';
@@ -9,6 +10,7 @@ import 'media_ref.dart';
 import 'remote_library.dart';
 import 'simkl_tracker.dart';
 import 'simkl_watching.dart';
+import 'token_store.dart';
 import 'tracker.dart';
 import 'trakt_tracker.dart';
 import 'wetrakr_tracker.dart';
@@ -37,15 +39,48 @@ class WatchedSync {
   static const newTitles = 100;
 
   static bool _busy = false;
+  static Future<int>? _pulling;
+
+  /// Before playback starts: if Simkl is connected and the last look is older than 30 seconds,
+  /// or a look is already running, wait up to 3 seconds for `/sync/activities` and playback so
+  /// a newer pause from another app is used. Offline or slow, playback still starts.
+  static Future<void> beforePlayback() async {
+    try {
+      await _beforePlayback().timeout(const Duration(seconds: 3));
+    } catch (_) {}
+  }
+
+  static Future<void> _beforePlayback() async {
+    if (!AppSettings.simklScrobble.value) return;
+    if (await TokenStore.read(TrackerId.simkl) == null) return;
+    if ((SimklTracker.remaining ?? 500) < 50) return;
+    final pending = _pulling;
+    if (pending != null) {
+      await pending;
+      return;
+    }
+    final p = await SharedPreferences.getInstance();
+    final last = DateTime.fromMillisecondsSinceEpoch(p.getInt(_k(TrackerId.simkl, 'at')) ?? 0);
+    if (DateTime.now().difference(last) < const Duration(seconds: 30)) return;
+    await pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+  }
 
   // ("watched2": every copy looks at the whole history once more, now that none of it is dropped)
   static String _k(TrackerId id, String what) => 'trackers.${id.name}.watched2.$what';
 
   /// Looks at the services [on] says to (signed in, and "Scrobble what I watch" on), each when
   /// it's due ([force]: now). Returns how many titles changed.
-  static Future<int> pull({required bool Function(TrackerId id) on, TrackerId? only, bool force = false, bool launch = false}) async {
-    if (_busy) return 0;
+  static Future<int> pull({required bool Function(TrackerId id) on, TrackerId? only, bool force = false, bool launch = false}) {
+    if (_busy) return _pulling ?? Future.value(0);
     _busy = true;
+    final done = _pull(on: on, only: only, force: force, launch: launch);
+    _pulling = done;
+    return done.whenComplete(() {
+      if (identical(_pulling, done)) _pulling = null;
+    });
+  }
+
+  static Future<int> _pull({required bool Function(TrackerId id) on, TrackerId? only, bool force = false, bool launch = false}) async {
     try {
       final p = await SharedPreferences.getInstance();
       var n = 0;
@@ -58,7 +93,8 @@ class WatchedSync {
           TrackerId.wetrakr => _wetrakrEvery,
           _ => SimklTracker.pollEvery(),
         };
-        // a cold start on PRO/VIP looks now, with a short floor so rapid restarts don't spam
+        // a cold start or coming back to the app, on PRO/VIP, looks now; 30 seconds keeps
+        // rapid restarts and resume flickers from spamming /sync/activities
         if (launch && id == TrackerId.simkl && (SimklTracker.accountType == 'pro' || SimklTracker.accountType == 'vip')) {
           every = const Duration(seconds: 30);
         }
@@ -178,11 +214,35 @@ class WatchedSync {
       final e = WatchProgress.entries.value.where((x) => x.media.key == k).firstOrNull;
       if (e == null || !e.inContinue) continue;
       if (e.updated.isAfter(paused)) continue; // carried on here after the remote pause
-      WatchProgress.dismiss(e.media);
+      final item = WatchProgress.itemKey(season: e.season, episode: e.episode);
+      if (e.seen(item) || WatchProgress.isSeen(e.media, season: e.season, episode: e.episode)) {
+        // watched there, and no playback left: the partial watch here is stale
+        _finishPartial(e);
+      } else {
+        WatchProgress.dismiss(e.media);
+      }
+      n++;
+    }
+    // a partial watch whose episode Simkl already counts as watched, with no playback of its own
+    for (final e in WatchProgress.continueWatching) {
+      if (now.containsKey(e.media.key)) continue;
+      final item = WatchProgress.itemKey(season: e.season, episode: e.episode);
+      final mark = e.marks[item] ?? 0;
+      if (mark <= 0 || mark < e.updated.millisecondsSinceEpoch) continue;
+      if (!e.seen(item) && !WatchProgress.isSeen(e.media, season: e.season, episode: e.episode)) continue;
+      _finishPartial(e);
       n++;
     }
     await p.setString(_k(id, 'paused'), json.encode({for (final MapEntry(:key, :value) in now.entries) key: value.toUtc().toIso8601String()}));
     return n;
+  }
+
+  static void _finishPartial(WatchEntry e) {
+    if (e.season != null && e.episode != null) {
+      WatchProgress.markEpisodes(e.media, [(season: e.season!, number: e.episode!, name: e.episodeName, runtime: e.duration.inMinutes)], watched: true);
+    } else {
+      WatchProgress.markFilm(e.media, watched: true, runtime: e.duration.inMinutes);
+    }
   }
 
   static Map<String, DateTime> _pausedAt(String? raw) {
