@@ -43,7 +43,7 @@ class WatchedSync {
 
   /// Looks at the services [on] says to (signed in, and "Scrobble what I watch" on), each when
   /// it's due ([force]: now). Returns how many titles changed.
-  static Future<int> pull({required bool Function(TrackerId id) on, TrackerId? only, bool force = false}) async {
+  static Future<int> pull({required bool Function(TrackerId id) on, TrackerId? only, bool force = false, bool launch = false}) async {
     if (_busy) return 0;
     _busy = true;
     try {
@@ -53,11 +53,15 @@ class WatchedSync {
         if ((only != null && id != only) || !on(id)) continue;
         final last = DateTime.fromMillisecondsSinceEpoch(p.getInt(_k(id, 'at')) ?? 0);
         if (id == TrackerId.simkl) await SimklTracker.ensurePlan();
-        final every = switch (id) {
+        var every = switch (id) {
           TrackerId.trakt => _traktEvery,
           TrackerId.wetrakr => _wetrakrEvery,
           _ => SimklTracker.pollEvery(),
         };
+        // a cold start on PRO/VIP looks now, with a short floor so rapid restarts don't spam
+        if (launch && id == TrackerId.simkl && (SimklTracker.accountType == 'pro' || SimklTracker.accountType == 'vip')) {
+          every = const Duration(seconds: 30);
+        }
         if (!force && DateTime.now().difference(last) < every) continue;
         // the user's other Simkl apps share the daily allowance: keep the last of it for scrobbles
         if (id == TrackerId.simkl && (SimklTracker.remaining ?? 500) < 50) continue;
@@ -119,13 +123,13 @@ class WatchedSync {
       });
     }
     // playback only when Simkl says a pause moved, or this copy has never read it (an upgrade)
-    final playMoved = savedPlayback == null || (r.playback != null && r.playback != savedPlayback);
+    final playMoved = backfill || savedPlayback == null || (r.playback != null && r.playback != savedPlayback);
     var playOk = true;
     if (playMoved) {
       final resume = await SimklTracker.playback();
       playOk = await LibraryImport.resolveIds(resume, wide: cursor == null);
       final media = resume.isEmpty ? <String, ({Media media, int? runtime})>{} : await LibraryImport.mediaFor(resume);
-      playOk = playOk && resume.every((t) => t.key == null || media.containsKey(t.key));
+      playOk = playOk && resume.every((t) => t.key != null && media.containsKey(t.key));
       if (resume.isNotEmpty) n += await LibraryImport.applyResume(resume, media: media);
       // a pause that left Simkl (finished or cleared on another device) leaves Continue
       // watching here too, unless this device recorded newer progress after that pause

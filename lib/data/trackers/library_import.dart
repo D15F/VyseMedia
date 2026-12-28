@@ -303,11 +303,14 @@ class LibraryImport {
       final d = Duration(minutes: minutes);
       entries.add(WatchEntry(media: m.media, season: t.season, episode: t.episode, position: d * ((t.progress ?? 0) / 100), duration: d, updated: t.at));
     }
-    WatchProgress.merge(entries);
+    // a finished title whose History stamp is newer must not hide a later pause of another
+    // episode; only a later watch of this same film or episode, or newer unfinished progress
+    // here, keeps the local place
+    final n = WatchProgress.mergeResume(entries);
     for (final w in entries) {
-      WatchProgress.reveal(w.media);
+      if (WatchProgress.find(w.media)?.inContinue ?? false) WatchProgress.reveal(w.media);
     }
-    return entries.length;
+    return n;
   }
 
   /// Minutes to place a resume point on: [known] when it is a real length, else a stand-in

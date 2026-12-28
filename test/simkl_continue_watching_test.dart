@@ -497,6 +497,30 @@ void main() {
       expect(SimklTracker.accountType, 'vip');
     });
 
+    test('a cold start on PRO or VIP looks even inside the 15-minute disk cooldown', () async {
+      plan = 'vip';
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch);
+      calls.clear();
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl);
+      expect(calls, isEmpty, reason: 'foreground resume keeps the 15-minute wait');
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
+      expect(calls, isNotEmpty, reason: 'cold launch bypasses the 15-minute wait');
+
+      calls.clear();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(seconds: 10)).millisecondsSinceEpoch);
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
+      expect(calls, isEmpty, reason: 'rapid restarts stay behind the 30-second floor');
+
+      plan = 'free';
+      SimklTracker.accountType = 'free';
+      calls.clear();
+      await p.setInt('trackers.simkl.watched2.at', DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch);
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, launch: true);
+      expect(calls, isEmpty, reason: 'free keeps the 60-minute cooldown on a cold start');
+    });
+
     test('a PRO account looks again after 15 minutes; a free one waits 60', () async {
       plan = 'pro';
       await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
@@ -653,6 +677,62 @@ void main() {
       expect(lastAllItems, contains('date_from=${Uri.encodeQueryComponent(WatchedSync.firstLook.toIso8601String())}'));
       expect(SimklWatching.statusesSeeded, isTrue);
       expect(SimklWatching.hiddenFromContinue('tv/801'), isTrue);
+    });
+
+    test('a status backfill re-reads playback even when a playback stamp is already saved', () async {
+      final p = await SharedPreferences.getInstance();
+      await p.setString('trackers.simkl.watched2.cursor', '2026-10-28T06:00:00Z');
+      await p.setString('trackers.simkl.watched2.playback', SimklTracker.playbackStamp(stamp)!);
+      expect(SimklWatching.statusesSeeded, isFalse);
+      calls.clear();
+      playbackBody = [pausedFilm];
+      await WatchedSync.pull(on: (id) => id == TrackerId.simkl, only: TrackerId.simkl, force: true);
+      expect(calls, contains('GET /sync/playback'));
+      expect(WatchProgress.find(film(496243))?.inContinue, isTrue);
+    });
+  });
+
+  group('applyResume vs a newer History stamp', () {
+    test('a Simkl pause lands even when the local finished entry is newer', () async {
+      final media = show(900);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 1, position: const Duration(minutes: 45), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 10, 29), episodes: {'S1E1': 1}),
+      ]);
+      final n = await LibraryImport.applyResume(
+        [RemoteTitle(kind: MediaKind.show, at: DateTime.utc(2026, 10, 28, 5), tmdb: 900, season: 1, episode: 2, progress: 40, runtime: 45)],
+        media: {'tv/900': (media: media, runtime: 45)},
+      );
+      expect(n, 1);
+      final e = WatchProgress.find(media)!;
+      expect(e.inContinue, isTrue);
+      expect((e.season, e.episode), (1, 2));
+      expect(e.fraction, closeTo(0.40, 0.01));
+    });
+
+    test('the same episode watched after the pause is left alone', () async {
+      final media = show(901);
+      WatchProgress.merge([
+        WatchEntry(media: media, season: 1, episode: 2, position: const Duration(minutes: 45), duration: const Duration(minutes: 45), updated: DateTime.utc(2026, 10, 29), episodes: {'S1E2': 1}),
+      ]);
+      final n = await LibraryImport.applyResume(
+        [RemoteTitle(kind: MediaKind.show, at: DateTime.utc(2026, 10, 28, 5), tmdb: 901, season: 1, episode: 2, progress: 40, runtime: 45)],
+        media: {'tv/901': (media: media, runtime: 45)},
+      );
+      expect(n, 0);
+      expect(WatchProgress.find(media)!.finished, isTrue);
+    });
+
+    test('newer unfinished progress here is kept', () async {
+      final media = film(902);
+      WatchProgress.merge([
+        WatchEntry(media: media, position: const Duration(minutes: 50), duration: const Duration(minutes: 100), updated: DateTime.utc(2026, 10, 29)),
+      ]);
+      final n = await LibraryImport.applyResume(
+        [RemoteTitle(kind: MediaKind.movie, at: DateTime.utc(2026, 10, 28, 5), tmdb: 902, progress: 20, runtime: 100)],
+        media: {'movie/902': (media: media, runtime: 100)},
+      );
+      expect(n, 0);
+      expect(WatchProgress.find(media)!.fraction, closeTo(0.50, 0.01));
     });
   });
 }

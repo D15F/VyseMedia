@@ -103,11 +103,12 @@ class TrackerHub {
 
   static Future<void> initialize() async {
     await _readAll();
-    // imported watchlists, and what was watched there: what changed since (once the app has
-    // settled), and again whenever the app comes back (each service only when it's due)
-    unawaited(Future<void>.delayed(const Duration(seconds: 20), () async {
-      await LibraryImport.follow();
-      await WatchedSync.pull(on: _watchedOn);
+    // what was watched or paused there: Continue watching first, then the watchlists. A cold
+    // start looks at Simkl PRO/VIP even inside the usual cooldown; coming back to the app keeps
+    // the plan-aware wait.
+    unawaited(Future<void>.delayed(const Duration(seconds: 2), () async {
+      await WatchedSync.pull(on: _watchedOn, launch: true);
+      unawaited(LibraryImport.follow());
     }));
     _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(WatchedSync.pull(on: _watchedOn)));
   }

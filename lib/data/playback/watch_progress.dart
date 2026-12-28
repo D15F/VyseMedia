@@ -707,6 +707,48 @@ class WatchProgress {
     _set(_cap(list));
   }
 
+  /// A pause from Simkl. Unlike [merge], a newer title-level History stamp does not drop it:
+  /// the pause lands unless this same film or episode was watched at or after [WatchEntry.updated]
+  /// (`paused_at`), or this device already has unfinished progress updated after that pause.
+  /// Marks and subtitles already here are kept, as [merge] keeps them.
+  static int mergeResume(List<WatchEntry> incoming) {
+    final byKey = {for (final e in entries.value) e.media.key: e};
+    var n = 0;
+    for (final w in incoming) {
+      final old = byKey[w.media.key];
+      if (old != null) {
+        final item = itemKey(season: w.season, episode: w.episode);
+        final mark = old.marks[item] ?? 0;
+        final watchedLater = mark > 0 && mark >= w.updated.millisecondsSinceEpoch;
+        final finishedHere = old.season == w.season && old.episode == w.episode && old.finished && !old.updated.isBefore(w.updated);
+        final filmDone = item == film && old.finished && !old.updated.isBefore(w.updated);
+        if (watchedLater || finishedHere || filmDone) continue;
+        if (old.inContinue && old.updated.isAfter(w.updated)) continue;
+      }
+      final episodes = {...?old?.episodes};
+      final marks = {...?old?.marks};
+      byKey[w.media.key] = WatchEntry(
+        media: w.media,
+        season: w.season,
+        episode: w.episode,
+        episodeName: w.episodeName,
+        position: w.position,
+        duration: w.duration,
+        updated: w.updated,
+        episodes: episodes,
+        subtitle: w.subtitle ?? (old != null && old.season == w.season && old.episode == w.episode ? old.subtitle : null),
+        subDelay: w.subtitle != null ? w.subDelay : (old != null && old.season == w.season && old.episode == w.episode ? old.subDelay : 0),
+        marks: marks,
+        server: w.server ?? old?.server,
+      );
+      n++;
+    }
+    if (n == 0) return 0;
+    final list = byKey.values.toList()..sort((a, b) => b.updated.compareTo(a.updated));
+    _set(_cap(list));
+    return n;
+  }
+
   // ── account sync ──
 
   static Future<Map<String, Map<String, dynamic>>> syncSnapshot() async => {for (final e in entries.value) e.media.key: e.toJson()};
